@@ -102,10 +102,19 @@ fn document_root_is_allowed(root: &str) -> bool {
     root.starts_with("/var/www/") && !root.contains("..")
 }
 
+#[derive(Deserialize)]
+struct PutSiteQuery {
+    /// The panel sets this when it creates a site. The domain has no owner at that
+    /// point, so nothing kept on disk under its name belongs to the new one.
+    #[serde(default)]
+    new_site: bool,
+}
+
 /// PUT /nginx/sites/:domain — Create or update site nginx config.
 async fn put_site(
     State(state): State<AppState>,
     Path(domain): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<PutSiteQuery>,
     Json(mut config): Json<SiteConfig>,
 ) -> Result<Json<NginxResponse>, (StatusCode, Json<NginxResponse>)> {
     // Validate domain format
@@ -134,6 +143,8 @@ async fn put_site(
     // Create app service for node/python runtimes
     if config.runtime == "node" || config.runtime == "python" {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
+            // It names the site's user in the unit and hands the folder over.
+            let _held = services::site_user::hold(&domain).await;
             if let Err(e) = services::app_process::create_app_service(
                 &domain, cmd, port, &config.runtime,
             ) {
@@ -159,11 +170,11 @@ async fn put_site(
         }
     }
 
-    // A caller that names no PHP version gets the template's default socket,
-    // which only Debian has. Name the RPM family's own one instead.
+    // A caller that names no PHP version still needs one: the site's own pool,
+    // and so the account its PHP runs as, hangs on it.
     if config.runtime == "php"
         && config.php_socket.is_none()
-        && let Some(version) = services::pkg::installed_php_version().await
+        && let Some(version) = services::pkg::default_php_version().await
     {
         // The panel's wire form: resolved to the real path just below.
         config.php_socket = Some(format!("unix:/run/php/php{version}-fpm.sock"));
@@ -292,11 +303,26 @@ async fn put_site(
             ));
         }
         // Ensure nginx can write to it
-        let (u, g) = crate::services::host_env::nginx_owner();
-        let owner = format!("{u}:{g}");
-        let _ = safe_command_sync("chown")
-            .args([&owner, &cache_dir])
-            .output();
+        if let Err(msg) = chown_cache_dir(&cache_dir) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(NginxResponse { success: false, message: msg }),
+            ));
+        }
+    }
+
+    // Before the render, which reads the body it replaces: a parked file left by an
+    // earlier site of this name would take the write and leave the new one offline.
+    if query.new_site
+        && let Err(e) = services::nginx::remove_domain_leftovers(&domain)
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(NginxResponse {
+                success: false,
+                message: format!("Could not clear what an earlier site of this name left behind: {e}"),
+            }),
+        ));
     }
 
     // Render nginx config from template
@@ -471,6 +497,25 @@ async fn put_site(
     }
 }
 
+#[derive(Deserialize)]
+struct AppStatusQuery {
+    port: u16,
+    /// Right after a start: wait for the app to answer or to die.
+    #[serde(default)]
+    wait: bool,
+}
+
+/// GET /nginx/sites/:domain/app — is a node/python site's app up, and what did it say.
+async fn app_status(
+    Path(domain): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<AppStatusQuery>,
+) -> Result<Json<services::app_process::AppStatus>, (StatusCode, String)> {
+    if !is_valid_domain(&domain) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid domain".into()));
+    }
+    Ok(Json(services::app_process::app_status(&domain, query.port, query.wait).await))
+}
+
 /// DELETE /nginx/sites/:domain — Remove site and all associated resources.
 async fn delete_site(
     Path(domain): Path<String>,
@@ -487,17 +532,31 @@ async fn delete_site(
 
     let config_path = format!("{}/{domain}.conf", services::nginx::sites_dir());
 
-    if !std::path::Path::new(&config_path).exists() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(NginxResponse {
-                success: false,
-                message: format!("No config found for {domain}"),
-            }),
-        ));
+    // A site can have a parked body and nothing in service (#227: it was written
+    // into one an earlier delete had left), or files and no vhost at all (an
+    // imported node or python site). Both still have to be deletable.
+    let in_service = std::path::Path::new(&config_path).exists();
+    let (_, parked) = services::nginx::vhost_paths(&domain);
+    let site_dir = format!("/var/www/{domain}");
+    // Git Deploy keeps the repository outside the site folder. It goes first: the
+    // next site of this name must not inherit it, whatever else is left here.
+    if let Err(e) = services::site_repo::remove(&domain) {
+        tracing::warn!("Failed to remove the Git repository of {domain}: {e}");
+    }
+    if !in_service
+        && !std::path::Path::new(&parked).exists()
+        && !std::path::Path::new(&site_dir).exists()
+    {
+        // Not an error: a site row can outlive everything on disk, and the panel
+        // must still be able to drop it. Nothing is touched, so a mistyped name
+        // cannot take a certificate that belongs to something else.
+        return Ok(Json(NginxResponse {
+            success: false,
+            message: format!("Nothing to remove for {domain}"),
+        }));
     }
 
-    if let Err(e) = std::fs::remove_file(&config_path) {
+    if in_service && let Err(e) = std::fs::remove_file(&config_path) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(NginxResponse {
@@ -507,8 +566,9 @@ async fn delete_site(
         ));
     }
 
-    // Reload nginx
-    if let Err(e) = services::nginx::reload().await {
+    // Reload nginx. With nothing in service there is nothing to reload, and
+    // another site's broken config must not keep this one from being deleted.
+    if in_service && let Err(e) = services::nginx::reload().await {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(NginxResponse {
@@ -519,6 +579,12 @@ async fn delete_site(
     }
 
     // Clean up all associated resources (best-effort, don't fail the delete)
+    // The parked body of a disabled site, the redirect rules and the password
+    // files. The next site on this name would otherwise inherit them.
+    if let Err(e) = services::nginx::remove_domain_leftovers(&domain) {
+        tracing::warn!("Failed to remove leftover files for {domain}: {e}");
+    }
+
     // FastCGI cache directory
     let cache_dir = format!(
         "/var/cache/nginx/fastcgi/{}",
@@ -562,7 +628,6 @@ async fn delete_site(
     }
 
     // Site files
-    let site_dir = format!("/var/www/{domain}");
     if std::path::Path::new(&site_dir).exists() {
         if let Err(e) = std::fs::remove_dir_all(&site_dir) {
             tracing::warn!("Failed to remove site files for {domain}: {e}");
@@ -689,7 +754,6 @@ async fn get_site(
     }))
 }
 
-/// POST /nginx/sites/{domain}/rename — Rename a site's domain.
 /// Copy the files directly inside `src` into `dst`, creating `dst`.
 ///
 /// Shallow on purpose: a certificate directory is a flat set of PEMs, and a
@@ -749,36 +813,155 @@ fn dir_is_occupied(path: &str) -> bool {
     }
 }
 
-/// Put carried trees back, most recent move first.
+/// One change the rename made on disk, kept so a rename that fails can put it back.
+enum RenameStep {
+    /// `from` was renamed to `to`: a directory, a log, a certificate directory,
+    /// a redirect or password file, a backup tree, an archive.
+    Moved { from: String, to: String },
+    /// `new_path` was written with a rewritten copy of `old_path`, and `old_path`
+    /// was removed. `displaced` is what `new_path` held before, if anything did;
+    /// `vhost` marks the site's own nginx config, the one whose restoration the
+    /// error message reports.
+    Rewritten { old_path: String, old_content: String, new_path: String, displaced: Option<String>, vhost: bool },
+    /// `path` did not exist and was created as a copy of a directory that stays.
+    Copied { path: String },
+    /// A PHP-FPM pool moved to the new name: its version, old config path, old body.
+    Pool { version: String, old_path: String, content: String },
+}
+
+/// What a rollback left undone.
+struct RollbackReport {
+    /// A vhost that already sat at the destination was put back.
+    displaced_restored: bool,
+    /// Steps that could not be undone, each worded for the operator.
+    stuck: Vec<String>,
+}
+
+impl RollbackReport {
+    /// Sentence appended to the error, so a rename that could not be fully undone
+    /// says which files are now under the wrong name.
+    fn stuck_note(&self) -> String {
+        if self.stuck.is_empty() {
+            String::new()
+        } else {
+            format!(" These could not be put back: {}.", self.stuck.join("; "))
+        }
+    }
+}
+
+/// Everything a rename changed, in the order it changed it.
 ///
-/// Best-effort by necessity — it runs on a path that is already failing — but
-/// never silent. A tree that cannot be put back is an archive the panel will
-/// look for under the old name and not find, which is the exact defect the
-/// carry exists to prevent, so both paths go into the log at ERROR.
-fn undo_backup_carry(carried: &[(String, String)], old_domain: &str) {
-    for (old_tree, new_tree) in carried.iter().rev() {
-        if let Err(e) = std::fs::rename(new_tree, old_tree) {
-            tracing::error!(
-                "Rolling back the rename of {old_domain}, but {new_tree} could not be put back                  at {old_tree}: {e}. Those archives are on disk under the new name while the                  panel will look for them under the old one."
-            );
+/// Every step that touches the disk goes through here, so the undo cannot drift
+/// from the doing. It used to be three copies of a hand-written list that put
+/// back the vhost, the pools, the webroot and the backup trees and nothing else:
+/// a rename that nginx then rejected left the certificate, the logs, the fail2ban
+/// jail, the password and redirect files and the parked vhost under the NEW name.
+struct RenameJournal {
+    new_domain: String,
+    steps: Vec<RenameStep>,
+    fail2ban_touched: bool,
+}
+
+impl RenameJournal {
+    fn new(new_domain: &str) -> Self {
+        Self { new_domain: new_domain.to_string(), steps: Vec::new(), fail2ban_touched: false }
+    }
+
+    /// Rename `from` to `to`, and remember it only if it happened.
+    fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+        std::fs::rename(from, to)?;
+        self.steps.push(RenameStep::Moved { from: from.to_string(), to: to.to_string() });
+        Ok(())
+    }
+
+    /// Move `from` to `to` with its body passed through `edit`, and remember it
+    /// only if it happened. For a file whose CONTENT names the old domain, so a
+    /// plain rename would leave it pointing at a path that no longer exists.
+    fn rename_rewriting(&mut self, from: &str, to: &str, edit: impl Fn(&str) -> String) -> std::io::Result<()> {
+        let body = std::fs::read_to_string(from)?;
+        let displaced = std::fs::read_to_string(to).ok();
+        std::fs::write(to, edit(&body))?;
+        self.rewrote(from, &body, to, displaced, false);
+        std::fs::remove_file(from).ok();
+        Ok(())
+    }
+
+    fn rewrote(&mut self, old_path: &str, old_content: &str, new_path: &str, displaced: Option<String>, vhost: bool) {
+        self.steps.push(RenameStep::Rewritten {
+            old_path: old_path.to_string(),
+            old_content: old_content.to_string(),
+            new_path: new_path.to_string(),
+            displaced,
+            vhost,
+        });
+    }
+
+    fn copied(&mut self, path: &str) {
+        self.steps.push(RenameStep::Copied { path: path.to_string() });
+    }
+
+    fn pool(&mut self, version: &str, old_path: &str, content: &str) {
+        self.steps.push(RenameStep::Pool {
+            version: version.to_string(),
+            old_path: old_path.to_string(),
+            content: content.to_string(),
+        });
+    }
+
+    /// Put everything back, most recent step first.
+    ///
+    /// Best-effort by necessity, since it runs on a path that is already failing,
+    /// but never silent: a step that cannot be undone is logged at ERROR and
+    /// returned, so the error the operator sees names it.
+    async fn undo(&self) -> RollbackReport {
+        let mut report = RollbackReport { displaced_restored: false, stuck: Vec::new() };
+        for step in self.steps.iter().rev() {
+            match step {
+                RenameStep::Moved { from, to } => {
+                    if let Err(e) = std::fs::rename(to, from) {
+                        tracing::error!("Rolling back a rename, but {to} could not be put back at {from}: {e}");
+                        report.stuck.push(format!("{to} is still at the new name, not at {from} ({e})"));
+                    }
+                }
+                RenameStep::Rewritten { old_path, old_content, new_path, displaced, vhost } => {
+                    if let Err(e) = std::fs::write(old_path, old_content) {
+                        tracing::error!("Rolling back a rename, but {old_path} could not be rewritten: {e}");
+                        report.stuck.push(format!("{old_path} could not be rewritten ({e})"));
+                    }
+                    let restored = services::nginx::restore_or_remove(new_path, displaced.as_deref());
+                    report.displaced_restored |= *vhost && restored;
+                }
+                RenameStep::Copied { path } => {
+                    if let Err(e) = std::fs::remove_dir_all(path) {
+                        tracing::error!("Rolling back a rename, but the copy at {path} could not be removed: {e}");
+                        report.stuck.push(format!("the copy at {path} was left behind ({e})"));
+                    }
+                }
+                RenameStep::Pool { version, old_path, content } => {
+                    let new_pool = services::fpm_pools::pool_name(&self.new_domain);
+                    let new_path = std::path::Path::new(old_path).with_file_name(format!("{new_pool}.conf"));
+                    let _ = services::fpm_pools::remove(&new_path.to_string_lossy()).await;
+                    if let Err(e) = services::fpm_pools::write(old_path, content).await {
+                        tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
+                        report.stuck.push(format!("PHP-FPM pool {old_path} was not restored ({e})"));
+                    }
+                    if let Err(e) = services::nginx::reload_php_fpm(version).await {
+                        tracing::warn!("Failed to reload PHP {version} after restoring its pool: {e}");
+                    }
+                }
+            }
         }
+        if self.fail2ban_touched {
+            let _ = safe_command_sync("systemctl").args(["reload", "fail2ban"]).output();
+        }
+        report
     }
 }
 
-async fn undo_pool_rename(moved: &[(String, String, String)], new_domain: &str) {
-    let new_pool = services::fpm_pools::pool_name(new_domain);
-    for (version, old_path, content) in moved {
-        let new_path = std::path::Path::new(old_path).with_file_name(format!("{new_pool}.conf"));
-        let _ = services::fpm_pools::remove(&new_path.to_string_lossy()).await;
-        if let Err(e) = services::fpm_pools::write(old_path, content).await {
-            tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
-        }
-        if let Err(e) = services::nginx::reload_php_fpm(version).await {
-            tracing::warn!("Failed to reload PHP {version} after restoring its pool: {e}");
-        }
-    }
-}
-
+/// POST /nginx/sites/{domain}/rename — Rename a site's domain.
+///
+/// Every change goes through a `RenameJournal`, so a rename that fails after the
+/// first move puts everything it touched back.
 async fn rename_site(
     Path(old_domain): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -836,16 +1019,35 @@ async fn rename_site(
     // Read before anything moves: the owner marker names the old domain.
     let sftp_uid = services::sftp_accounts::account_of(&old_domain);
 
+    let mut journal = RenameJournal::new(new_domain);
+
     // 1. Rename site directory
     let old_dir = format!("/var/www/{old_domain}");
     let new_dir = format!("/var/www/{new_domain}");
     if std::path::Path::new(&old_dir).exists() {
-        if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+        if let Err(e) = journal.rename(&old_dir, &new_dir) {
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
                 success: false, message: format!("Failed to rename site directory: {e}"),
             })));
         }
         tracing::info!("Renamed site dir: {old_dir} → {new_dir}");
+    }
+
+    // 1b. The Git Deploy repository, if the site has one. Whatever sits under the
+    // new name is a leftover of a site that is gone.
+    let old_repo = services::site_repo::path(&old_domain);
+    if old_repo.exists() {
+        let new_repo = services::site_repo::path(new_domain);
+        let moved = services::site_repo::replace_dir(&new_repo).and_then(|()| {
+            journal.rename(&old_repo.to_string_lossy(), &new_repo.to_string_lossy())
+        });
+        if let Err(e) = moved {
+            let report = journal.undo().await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
+                success: false,
+                message: format!("Failed to move the Git repository: {e}.{}", report.stuck_note()),
+            })));
+        }
     }
 
     // 2. Read nginx config and replace domain references
@@ -873,14 +1075,14 @@ async fn rename_site(
         );
     }
     if let Err(e) = std::fs::write(&new_conf, &new_content) {
-        // Rollback directory rename
-        if std::path::Path::new(&new_dir).exists() {
-            std::fs::rename(&new_dir, &old_dir).ok();
-        }
+        // The write may have left a partial file, and the old vhost is untouched.
+        services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
+        let report = journal.undo().await;
         return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
-            success: false, message: format!("Failed to write new config: {e}"),
+            success: false, message: format!("Failed to write new config: {e}.{}", report.stuck_note()),
         })));
     }
+    journal.rewrote(&old_conf, &config_content, &new_conf, displaced.clone(), true);
 
     // 4. Remove old config
     std::fs::remove_file(&old_conf).ok();
@@ -899,7 +1101,9 @@ async fn rename_site(
             Ok(parked) => {
                 let carried = rename_pool_names(&parked, &old_domain, new_domain)
                     .replace(&old_domain, new_domain);
+                let displaced_parked = std::fs::read_to_string(&new_parked).ok();
                 if std::fs::write(&new_parked, &carried).is_ok() {
+                    journal.rewrote(&old_parked, &parked, &new_parked, displaced_parked, false);
                     std::fs::remove_file(&old_parked).ok();
                     tracing::info!(
                         "Carried the parked configuration for disabled site {old_domain} over to {new_domain}"
@@ -941,11 +1145,15 @@ async fn rename_site(
                  moving it, so the sites still pointing at it keep working. The copy is a \
                  snapshot: reissue a certificate for {new_domain} before the original expires."
             );
+            // Only a directory this rename creates is this rename's to remove.
+            if !std::path::Path::new(&new_ssl).exists() {
+                journal.copied(&new_ssl);
+            }
             if let Err(e) = copy_dir_shallow(&old_ssl, &new_ssl) {
                 tracing::warn!("Could not copy {old_ssl} to {new_ssl}: {e}");
             }
-        } else {
-            std::fs::rename(&old_ssl, &new_ssl).ok();
+        } else if let Err(e) = journal.rename(&old_ssl, &new_ssl) {
+            tracing::warn!("Could not move {old_ssl} to {new_ssl}: {e}");
         }
     }
 
@@ -953,14 +1161,15 @@ async fn rename_site(
     for suffix in &["access.log", "error.log"] {
         let old_log = format!("/var/log/nginx/{old_domain}.{suffix}");
         let new_log = format!("/var/log/nginx/{new_domain}.{suffix}");
-        if std::path::Path::new(&old_log).exists() {
-            std::fs::rename(&old_log, &new_log).ok();
+        if std::path::Path::new(&old_log).exists()
+            && let Err(e) = journal.rename(&old_log, &new_log)
+        {
+            tracing::warn!("Could not move {old_log} to {new_log}: {e}");
         }
     }
 
     // 7. Rename PHP-FPM pool configs. The pool is reloaded here, before nginx
     // is, so the socket the new vhost names exists when it starts serving.
-    let mut moved_pools: Vec<(String, String, String)> = Vec::new();
     for layout in services::fpm_pools::layouts().await {
         let version = layout.version.as_str();
         let old_pool_path = layout.config_path(&old_domain);
@@ -977,7 +1186,7 @@ async fn rename_site(
             if let Err(e) = services::nginx::reload_php_fpm(version).await {
                 tracing::warn!("Failed to reload PHP {version} after renaming its pool: {e}");
             }
-            moved_pools.push((version.to_string(), old_pool_path, pool_content));
+            journal.pool(version, &old_pool_path, &pool_content);
         }
     }
 
@@ -1008,8 +1217,20 @@ async fn rename_site(
             let updated = jail_content
                 .replace(&old_jail, &new_jail)
                 .replace(&old_domain, new_domain);
-            std::fs::write(&new_jail_path, updated).ok();
-            std::fs::remove_file(&old_jail_path).ok();
+            // Remove the old jail only once the new one is on disk: a write that
+            // failed followed by a delete leaves the domain with no jail at all.
+            let displaced_jail = std::fs::read_to_string(&new_jail_path).ok();
+            match std::fs::write(&new_jail_path, updated) {
+                Ok(()) => {
+                    journal.rewrote(&old_jail_path, &jail_content, &new_jail_path, displaced_jail, false);
+                    journal.fail2ban_touched = true;
+                    std::fs::remove_file(&old_jail_path).ok();
+                }
+                Err(e) => tracing::warn!(
+                    "Could not write fail2ban jail {new_jail_path}: {e}. {old_jail_path} is left \
+                     in place so the domain stays protected."
+                ),
+            }
             let _ = safe_command_sync("systemctl")
                 .args(["reload", "fail2ban"])
                 .output();
@@ -1021,13 +1242,35 @@ async fn rename_site(
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
         if std::path::Path::new(&old_file).exists() {
-            std::fs::rename(&old_file, &new_file).ok();
+            // The auth include names the site's htpasswd file by path, and that
+            // file moves below: a plain rename left every password-protected
+            // site pointing at a file that was gone, so nginx could not open it
+            // and the site answered 403 to the right password.
+            let moved = if *dir == "/etc/nginx/auth" {
+                journal.rename_rewriting(&old_file, &new_file, |body| {
+                    body.replace(
+                        &format!("/etc/nginx/htpasswd/{old_domain};"),
+                        &format!("/etc/nginx/htpasswd/{new_domain};"),
+                    )
+                })
+            } else {
+                journal.rename(&old_file, &new_file)
+            };
+            if let Err(e) = moved {
+                tracing::warn!("Could not move {old_file} to {new_file}: {e}");
+            }
         }
         // Also handle files without .conf extension (htpasswd)
         let old_plain = format!("{dir}/{old_domain}");
         let new_plain = format!("{dir}/{new_domain}");
-        if std::path::Path::new(&old_plain).exists() && !old_plain.ends_with(".conf") {
-            std::fs::rename(&old_plain, &new_plain).ok();
+        if std::path::Path::new(&old_plain).exists()
+            && !old_plain.ends_with(".conf")
+            && let Err(e) = journal.rename(&old_plain, &new_plain)
+        {
+            tracing::warn!(
+                "Could not move {old_plain} to {new_plain}: {e}. Password protection on the \
+                 renamed site may not work until it is moved by hand."
+            );
         }
     }
 
@@ -1051,19 +1294,13 @@ async fn rename_site(
         if let Some(parent) = std::path::Path::new(new_tree).parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        match std::fs::rename(old_tree, new_tree) {
+        match journal.rename(old_tree, new_tree) {
             Ok(()) => {
                 carried.push((old_tree.clone(), new_tree.clone()));
                 tracing::info!("Carried backups for {old_domain}: {old_tree} to {new_tree}");
             }
             Err(e) => {
-                undo_backup_carry(&carried, &old_domain);
-                undo_pool_rename(&moved_pools, new_domain).await;
-                std::fs::write(&old_conf, &config_content).ok();
-                services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-                if std::path::Path::new(&new_dir).exists() {
-                    std::fs::rename(&new_dir, &old_dir).ok();
-                }
+                let report = journal.undo().await;
                 // A destination that filled up is the operator's to clear, so it
                 // gets a status that carries this sentence to them. Anything else
                 // is this machine's fault and keeps its incident id.
@@ -1076,7 +1313,8 @@ async fn rename_site(
                     success: false,
                     message: format!(
                         "Could not move {old_tree} to {new_tree}: {e}. The rename was rolled \
-                         back and {old_domain} is unchanged."
+                         back and {old_domain} is unchanged.{}",
+                        report.stuck_note()
                     ),
                 })));
             }
@@ -1101,9 +1339,9 @@ async fn rename_site(
                     continue;
                 };
                 let renamed = format!("{new_prefix}{rest}");
-                if let Err(e) = std::fs::rename(
-                    std::path::Path::new(&moved_dir).join(&name),
-                    std::path::Path::new(&moved_dir).join(&renamed),
+                if let Err(e) = journal.rename(
+                    &std::path::Path::new(&moved_dir).join(&name).to_string_lossy(),
+                    &std::path::Path::new(&moved_dir).join(&renamed).to_string_lossy(),
                 ) {
                     tracing::warn!("Could not rename archive {name} to {renamed}: {e}");
                 } else {
@@ -1127,8 +1365,17 @@ async fn rename_site(
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
             if let Err(e) = services::nginx::reload().await {
+                // nginx still serves the old configuration from memory and the
+                // panel will keep the old name, so leaving the files under the new
+                // one would split the two. Put them back.
+                let report = journal.undo().await;
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
-                    success: false, message: format!("Config valid but reload failed: {e}"),
+                    success: false,
+                    message: format!(
+                        "Config valid but reload failed: {e}. The rename was rolled back and \
+                         {old_domain} is unchanged.{}",
+                        report.stuck_note()
+                    ),
                 })));
             }
             tracing::info!("Domain renamed: {old_domain} → {new_domain}");
@@ -1136,6 +1383,9 @@ async fn rename_site(
             // here is reported rather than returned as one.
             let mut message = format!("Domain renamed from {old_domain} to {new_domain}");
             let mut warnings: Vec<String> = Vec::new();
+            // Read before the account moves: that kills every process of the account,
+            // the app included, and a unit that looks stopped would stay stopped.
+            let app_was_running = services::app_process::app_service_running(&old_domain);
             if let Some(uid) = sftp_uid {
                 if let Err(e) = services::sftp_accounts::move_account(&old_domain, new_domain, uid).await {
                     tracing::error!("SFTP did not follow {old_domain} to {new_domain}: {e}");
@@ -1143,6 +1393,14 @@ async fn rename_site(
                         "SFTP did not follow the new name ({e}). Switch SFTP off and on again."
                     ));
                 }
+            }
+            // After the account moved, so a failure here never leaves the unit
+            // pointing at a user that is gone.
+            if let Err(e) = services::app_process::rename_app_service(&old_domain, new_domain, app_was_running) {
+                tracing::error!("App service did not follow {old_domain} to {new_domain}: {e}");
+                warnings.push(format!(
+                    "The app process did not follow the new name ({e})."
+                ));
             }
             if let Err(e) = services::wordpress::rename_auto_update_line(&old_domain, new_domain).await {
                 tracing::error!("Auto-update cron did not follow {old_domain}: {e}");
@@ -1154,35 +1412,24 @@ async fn rename_site(
             Ok(Json(NginxResponse { success: true, message }))
         }
         Ok(output) => {
-            // Rollback: restore old config, and put back whatever we displaced
-            // at the destination rather than deleting it.
-            std::fs::write(&old_conf, &config_content).ok();
-            undo_backup_carry(&carried, &old_domain);
-            undo_pool_rename(&moved_pools, new_domain).await;
-            let restored = services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-            if std::path::Path::new(&new_dir).exists() {
-                std::fs::rename(&new_dir, &old_dir).ok();
-            }
+            // Rollback: put back every change, including the vhost it displaced
+            // at the destination rather than deleting that.
+            let report = journal.undo().await;
             Err((StatusCode::BAD_REQUEST, Json(NginxResponse {
                 success: false,
                 message: format!(
-                    "Nginx config test failed after rename: {}{}",
+                    "Nginx config test failed after rename: {}{}{}",
                     output.stderr,
-                    services::nginx::restore_note(restored)
+                    services::nginx::restore_note(report.displaced_restored),
+                    report.stuck_note()
                 ),
             })))
         }
         Err(e) => {
-            std::fs::write(&old_conf, &config_content).ok();
-            undo_backup_carry(&carried, &old_domain);
-            undo_pool_rename(&moved_pools, new_domain).await;
-            services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-            if std::path::Path::new(&new_dir).exists() {
-                std::fs::rename(&new_dir, &old_dir).ok();
-            }
+            let report = journal.undo().await;
             Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
                 success: false,
-                message: format!("Failed to test config: {e}"),
+                message: format!("Failed to test config: {e}.{}", report.stuck_note()),
             })))
         }
     }
@@ -1258,7 +1505,15 @@ async fn add_redirect(
                 include_line,
                 &site_content[pos..]
             );
-            std::fs::write(&site_conf, new_content).ok();
+            // The rule file is useless until the site includes it: a write that
+            // fails here would otherwise report a redirect that nginx never reads.
+            if let Err(e) = std::fs::write(&site_conf, new_content) {
+                std::fs::write(&redirects_file, &existing).ok();
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not include the redirect in the site config: {e}"),
+                ));
+            }
         }
     }
 
@@ -1346,7 +1601,12 @@ async fn remove_redirect(
         .filter(|l| !l.contains(&format!("location = {source} ")))
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&redirects_file, format!("{cleaned}\n")).ok();
+    std::fs::write(&redirects_file, format!("{cleaned}\n")).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Could not remove the redirect: {e}"),
+        )
+    })?;
 
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
@@ -1357,7 +1617,18 @@ async fn remove_redirect(
                 ));
             }
         }
-        _ => {}
+        _ => {
+            // Answering ok here would tell the user the redirect is gone while
+            // nginx still serves it (it never reloaded), and the rejected file
+            // would break every later test. Put the rule back.
+            if let Err(e) = std::fs::write(&redirects_file, &content) {
+                tracing::error!("Could not restore {redirects_file} after a rejected config: {e}");
+            }
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Nginx config test failed — the redirect was kept",
+            ));
+        }
     }
 
     tracing::info!("Redirect removed: {source} from {domain}");
@@ -1377,6 +1648,52 @@ struct PasswordProtectRequest {
 }
 
 /// POST /nginx/password-protect — Enable basic auth on a path.
+/// Marker line that opens the whole-site (`/`) password rule in an auth file.
+const ROOT_AUTH_MARKER: &str = "# dockpanel-root-auth";
+
+/// The rule that protects the whole site. It is written at SERVER level, not as
+/// `location / {}`: the vhost already has a `location /`, so a second one makes
+/// `nginx -t` fail with a duplicate-location error, and a `location ^~ /` would
+/// win over the vhost's own regex denies (`.env`, `.php`) and publish them after
+/// login. `auth_basic` at server level is inherited by every location. The ACME
+/// challenge path stays open, or certificate issuance and renewal would get a 401:
+/// `auth_basic` takes a variable, and the value `off` cancels it for that URI.
+fn root_auth_block(htpasswd_file: &str) -> String {
+    format!(
+        "{ROOT_AUTH_MARKER}\nset $dp_auth_realm \"Restricted\";\n\
+         if ($uri ~ ^/\\.well-known/acme-challenge/) {{ set $dp_auth_realm off; }}\n\
+         auth_basic $dp_auth_realm;\nauth_basic_user_file {htpasswd_file};\n"
+    )
+}
+
+/// Drop the whole-site rule from an auth file, keeping every `location` rule.
+fn strip_root_auth(content: &str) -> String {
+    let mut out = String::new();
+    let mut in_rule = false;
+    for line in content.lines() {
+        if line.trim() == ROOT_AUTH_MARKER {
+            in_rule = true;
+            continue;
+        }
+        if in_rule {
+            if line.starts_with("set $dp_auth_realm")
+                || line.starts_with("if ($uri ~ ^/")
+                || line.starts_with("auth_basic ")
+            {
+                continue;
+            }
+            if line.starts_with("auth_basic_user_file ") {
+                in_rule = false;
+                continue;
+            }
+            in_rule = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 async fn password_protect(
     Json(body): Json<PasswordProtectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
@@ -1426,15 +1743,31 @@ async fn password_protect(
     if !path.starts_with('/') || path.contains(|c: char| c.is_whitespace() || c == ';' || c == '{' || c == '}' || c == '\n' || c == '\r') {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid path format"));
     }
-    let auth_block = format!(
-        "location {} {{\n    auth_basic \"Restricted\";\n    auth_basic_user_file {};\n    try_files $uri $uri/ =404;\n}}\n",
-        path, htpasswd_file
-    );
+    let root = path == "/";
+    let auth_block = if root {
+        root_auth_block(&htpasswd_file)
+    } else {
+        format!(
+            "location {} {{\n    auth_basic \"Restricted\";\n    auth_basic_user_file {};\n    try_files $uri $uri/ =404;\n}}\n",
+            path, htpasswd_file
+        )
+    };
 
     // Check if auth block for this path already exists
     let existing_auth = std::fs::read_to_string(&auth_file).unwrap_or_default();
-    if !existing_auth.contains(&format!("location {} ", path)) {
-        std::fs::write(&auth_file, format!("{existing_auth}{auth_block}")).ok();
+    let already = if root {
+        existing_auth.contains(ROOT_AUTH_MARKER)
+    } else {
+        existing_auth.contains(&format!("location {} ", path))
+    };
+    if !already {
+        // Password protection that was not written is a site left open: say so.
+        std::fs::write(&auth_file, format!("{existing_auth}{auth_block}")).map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Could not write the password-protection rule: {e}"),
+            )
+        })?;
     }
 
     // Include in site config if not already
@@ -1452,7 +1785,12 @@ async fn password_protect(
                 include_line,
                 &site_content[pos..]
             );
-            std::fs::write(&site_conf, new_content).ok();
+            std::fs::write(&site_conf, new_content).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not include the password-protection rule in the site config: {e}"),
+                )
+            })?;
         }
     }
 
@@ -1466,9 +1804,18 @@ async fn password_protect(
             }
         }
         _ => {
+            // Rollback: a rule nginx rejects must not stay on disk, or every later
+            // test and reload on this box fails with it.
+            if let Err(e) = std::fs::write(&auth_file, &existing_auth) {
+                tracing::error!("Could not restore {auth_file} after a rejected config: {e}");
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Nginx config test failed and the rule could not be reverted ({e}); nginx will keep failing until {auth_file} is fixed"),
+                ));
+            }
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
-                "Nginx config test failed",
+                "Nginx config test failed — password protection reverted",
             ));
         }
     }
@@ -1492,17 +1839,22 @@ async fn list_protected(Path(domain): Path<String>) -> Result<Json<serde_json::V
     let htpasswd_file = format!("/etc/nginx/htpasswd/{domain}");
     let users_content = std::fs::read_to_string(&htpasswd_file).unwrap_or_default();
 
-    let paths: Vec<String> = content
-        .lines()
-        .filter(|l| l.contains("location "))
-        .filter_map(|l| {
-            l.split("location ")
-                .nth(1)?
-                .split(' ')
-                .next()
-                .map(|s| s.to_string())
-        })
-        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    if content.contains(ROOT_AUTH_MARKER) {
+        paths.push("/".to_string());
+    }
+    paths.extend(
+        content
+            .lines()
+            .filter(|l| l.contains("location "))
+            .filter_map(|l| {
+                l.split("location ")
+                    .nth(1)?
+                    .split(' ')
+                    .next()
+                    .map(|s| s.to_string())
+            }),
+    );
 
     let users: Vec<String> = users_content
         .lines()
@@ -1528,12 +1880,13 @@ async fn remove_protection(
     let auth_file = format!("/etc/nginx/auth/{domain}.conf");
     let content = std::fs::read_to_string(&auth_file).unwrap_or_default();
 
-    // Remove the location block for this path
+    // Remove the rule for this path
+    let source = if path == "/" { strip_root_auth(&content) } else { content.clone() };
     let mut cleaned = String::new();
     let mut skip = false;
     let mut brace_count: i32 = 0;
-    for line in content.lines() {
-        if line.contains(&format!("location {} ", path)) || line.contains(&format!("location {path} ")) {
+    for line in source.lines() {
+        if path != "/" && (line.contains(&format!("location {} ", path)) || line.contains(&format!("location {path} "))) {
             skip = true;
             brace_count = 0;
         }
@@ -1550,72 +1903,12 @@ async fn remove_protection(
         cleaned.push('\n');
     }
 
-    std::fs::write(&auth_file, cleaned).ok();
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
-                return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
-                ));
-            }
-        }
-        _ => {}
-    }
-
-    tracing::info!("Password protection removed from {domain} path {path}");
-    Ok(Json(serde_json::json!({ "ok": true })))
-}
-
-// ──────────────────────────────────────────────────────────────
-// Domain Aliases
-// ──────────────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct AliasRequest {
-    domain: String,
-    alias: String,
-}
-
-/// POST /nginx/aliases/add — Add a domain alias to a site.
-async fn add_alias(
-    Json(body): Json<AliasRequest>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    if body.domain.is_empty() || body.alias.is_empty() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Missing fields"));
-    }
-    if !super::is_valid_domain(&body.domain) {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
-    }
-    if !super::is_valid_domain(&body.alias) {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid alias domain format"));
-    }
-
-    let site_conf = format!("{}/{}.conf", services::nginx::sites_dir(), body.domain);
-    let content = std::fs::read_to_string(&site_conf)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
-
-    // Add alias to server_name line
-    let new_content = content.replace(
-        &format!("server_name {};", body.domain),
-        &format!("server_name {} {};", body.domain, body.alias),
-    );
-
-    if new_content == content {
-        return Err(api_err(
+    std::fs::write(&auth_file, cleaned).map_err(|e| {
+        api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not find server_name directive",
-        ));
-    }
-
-    let tmp = format!("{site_conf}.tmp");
-    std::fs::write(&tmp, &new_content)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
-    std::fs::rename(&tmp, &site_conf).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"))
+            &format!("Could not remove the password-protection rule: {e}"),
+        )
     })?;
-
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
             if let Err(e) = services::nginx::reload().await {
@@ -1626,18 +1919,110 @@ async fn add_alias(
             }
         }
         _ => {
-            // Revert
-            std::fs::write(&site_conf, &content).ok();
-            if let Err(e) = services::nginx::reload().await {
-                tracing::warn!("Nginx reload failed during alias rollback for {}: {e}", body.domain);
+            // Answering ok here would tell the user the site is open while nginx
+            // still enforces the old rule (it never reloaded). Put the rule back.
+            if let Err(e) = std::fs::write(&auth_file, &content) {
+                tracing::error!("Could not restore {auth_file} after a rejected config: {e}");
             }
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
-                "Nginx test failed — alias reverted",
+                "Nginx config test failed — the password protection was kept",
             ));
         }
     }
 
+    tracing::info!("Password protection removed from {domain} path {path}");
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ──────────────────────────────────────────────────────────────
+// Domain Aliases
+// ──────────────────────────────────────────────────────────────
+
+// The extra names live on the vhost's `server_name` line and nowhere else:
+// `services::nginx::render_site_config` reads them back from the file it
+// replaces, so every writer (settings change, certificate renewal, deploy)
+// keeps them. Adding and removing go through the same two helpers.
+
+#[derive(Deserialize)]
+struct AliasRequest {
+    domain: String,
+    alias: String,
+}
+
+/// Replace the extra names of `domain`'s vhost with `change(current)`, then make
+/// nginx load it; the old body is put back if nginx refuses the new one. A site
+/// that is switched off has its body parked and nothing in service, so it is
+/// only written.
+async fn edit_aliases(
+    domain: &str,
+    change: impl FnOnce(Vec<String>) -> Result<Vec<String>, ApiErr>,
+) -> Result<(), ApiErr> {
+    let _guard = crate::site_lock::lock_site(domain).await;
+    let target = services::nginx::vhost_target(domain);
+    let path = target.path().to_string();
+    let content = std::fs::read_to_string(&path)
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
+
+    let aliases = change(services::nginx::server_aliases_in(&content, domain))?;
+    let new_content = services::nginx::with_server_aliases(&content, domain, &aliases)
+        .ok_or_else(|| {
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not find server_name directive")
+        })?;
+
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, &new_content)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"))
+        })?;
+
+    if !target.is_live() {
+        return Ok(());
+    }
+    match services::nginx::test_config().await {
+        Ok(output) if output.success => services::nginx::reload().await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Config saved but nginx reload failed: {e}"),
+            )
+        }),
+        _ => {
+            services::nginx::restore_or_remove(&path, Some(&content));
+            if let Err(e) = services::nginx::reload().await {
+                tracing::warn!("Nginx reload failed during alias rollback for {domain}: {e}");
+            }
+            Err(api_err(StatusCode::BAD_REQUEST, "Nginx test failed — change reverted"))
+        }
+    }
+}
+
+/// POST /nginx/aliases/add — Add a domain alias (or `*.zone` wildcard) to a site.
+async fn add_alias(
+    Json(body): Json<AliasRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if body.domain.is_empty() || body.alias.is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Missing fields"));
+    }
+    if !super::is_valid_domain(&body.domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    if !super::is_valid_server_alias(&body.alias) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid alias domain format"));
+    }
+    if body.alias == body.domain {
+        return Err(api_err(StatusCode::BAD_REQUEST, "The alias is the site's own domain"));
+    }
+    let alias = body.alias.clone();
+    edit_aliases(&body.domain, |mut names| {
+        if names.contains(&alias) {
+            return Err(api_err(StatusCode::CONFLICT, "Alias already exists"));
+        }
+        names.push(alias);
+        Ok(names)
+    })
+    .await?;
     tracing::info!("Domain alias added: {} → {}", body.alias, body.domain);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1647,30 +2032,10 @@ async fn list_aliases(Path(domain): Path<String>) -> Result<Json<serde_json::Val
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let site_conf = format!("{}/{domain}.conf", services::nginx::sites_dir());
-    let content = std::fs::read_to_string(&site_conf).unwrap_or_default();
-
-    let mut aliases: Vec<String> = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("server_name ") {
-            let names_part = trimmed
-                .strip_prefix("server_name ")
-                .unwrap_or("")
-                .trim_end_matches(';')
-                .trim();
-            for name in names_part.split_whitespace() {
-                if name != domain {
-                    aliases.push(name.to_string());
-                }
-            }
-        }
-    }
-
-    // Deduplicate
+    let content = std::fs::read_to_string(services::nginx::vhost_target(&domain).path())
+        .unwrap_or_default();
+    let mut aliases = services::nginx::server_aliases_in(&content, &domain);
     aliases.sort();
-    aliases.dedup();
-
     Ok(Json(serde_json::json!({ "aliases": aliases })))
 }
 
@@ -1682,42 +2047,20 @@ async fn remove_alias(
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let alias = body
-        .get("alias")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let alias = body.get("alias").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if alias.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Alias required"));
     }
-
-    let site_conf = format!("{}/{domain}.conf", services::nginx::sites_dir());
-    let content = std::fs::read_to_string(&site_conf)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
-
-    // Remove alias from server_name lines
-    let new_content = content
-        .replace(&format!(" {alias}"), "")
-        .replace(&format!("{alias} "), "");
-
-    std::fs::write(&site_conf, &new_content).ok();
-
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
-                return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
-                ));
-            }
+    let wanted = alias.clone();
+    edit_aliases(&domain, |mut names| {
+        let before = names.len();
+        names.retain(|n| *n != wanted);
+        if names.len() == before {
+            return Err(api_err(StatusCode::NOT_FOUND, "Alias not found"));
         }
-        _ => {
-            std::fs::write(&site_conf, &content).ok();
-            if let Err(e) = services::nginx::reload().await {
-                tracing::warn!("Nginx reload failed during alias removal rollback for {domain}: {e}");
-            }
-        }
-    }
-
+        Ok(names)
+    })
+    .await?;
     tracing::info!("Domain alias removed: {alias} from {domain}");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -2333,11 +2676,12 @@ async fn purge_cache(
         Ok(_) => {
             // Recreate the empty directory
             std::fs::create_dir_all(&cache_dir).ok();
-            let (u, g) = crate::services::host_env::nginx_owner();
-            let owner = format!("{u}:{g}");
-            let _ = safe_command_sync("chown")
-                .args([&owner, &cache_dir])
-                .output();
+            if let Err(msg) = chown_cache_dir(&cache_dir) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(NginxResponse { success: false, message: msg }),
+                ));
+            }
             tracing::info!("FastCGI cache purged for {domain}");
             Ok(Json(NginxResponse {
                 success: true,
@@ -2580,9 +2924,12 @@ async fn waf_configure(
     std::fs::create_dir_all(log_dir).ok();
     std::fs::create_dir_all("/etc/modsecurity/sites").ok();
 
-    // Generate per-site config
-    let crs_dir = "/etc/modsecurity/crs";
-    let has_crs = std::path::Path::new(&format!("{crs_dir}/crs-setup.conf")).exists();
+    // Generate per-site config. `ensure` also repairs an install that ended up
+    // without rules, so enabling the WAF again is enough.
+    let crs_dir = crate::services::waf_rules::ensure()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))))?;
+    let crs_dir = crs_dir.display();
 
     let config = format!(
         "# WAF config for {domain} (managed by DockPanel)\n\
@@ -2590,17 +2937,12 @@ async fn waf_configure(
          SecRuleEngine {engine}\n\
          SecAuditLog {log_dir}/{safe_domain}_audit.log\n\
          SecAuditLogType Serial\n\
-         {crs_include}\n\
+         {body_parsers}\
+         Include {crs_dir}/crs-setup.conf\n\
+         Include {crs_dir}/rules/*.conf\n\
          # Allow larger request bodies for file uploads\n\
          SecRequestBodyLimit 52428800\n",
-        crs_include = if has_crs {
-            format!(
-                "Include {crs_dir}/crs-setup.conf\n\
-                 Include {crs_dir}/rules/*.conf"
-            )
-        } else {
-            "# OWASP CRS not found — basic protection only".to_string()
-        }
+        body_parsers = crate::services::waf_rules::BODY_PARSERS,
     );
 
     let config_path = format!("/etc/modsecurity/sites/{safe_domain}.conf");
@@ -2780,24 +3122,21 @@ async fn optimize_images(
     ).await.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false);
 
     if !has_tool {
-        // Try to install
+        // The agent runs under ProtectSystem=strict, so `apt-get` from here dies
+        // with "Read-only file system" on /var/cache/apt. `pkg::install` is the
+        // one path that leaves the sandbox, takes the package lock and knows the
+        // RHEL names (`libwebp-tools`, `libavif-tools`).
         let pkg = match format {
             "avif" => "libavif-bin",
             _ => "webp",
         };
-        let install = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            safe_command("sh")
-                .args(["-c", &format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}")])
-                .output()
-        ).await;
-
-        if install.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false) {
-            tracing::info!("Installed {pkg} for image optimization");
-        } else {
-            return Err((StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({
-                "error": format!("{tool} not available. Install '{pkg}' package.")
-            }))));
+        match crate::services::pkg::install(&[pkg]).await {
+            Ok(()) => tracing::info!("Installed {pkg} for image optimization"),
+            Err(e) => {
+                return Err((StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({
+                    "error": format!("{tool} not available and installing '{pkg}' failed: {e}")
+                }))));
+            }
         }
     }
 
@@ -2870,6 +3209,7 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/sites/{domain}/rename", post(rename_site))
         .route("/nginx/sites/{domain}/disable", post(disable_site))
         .route("/nginx/sites/{domain}/enable", post(enable_site))
+        .route("/nginx/sites/{domain}/app", get(app_status))
         .route("/nginx/sites/{domain}/cache/purge", post(purge_cache))
         .route("/nginx/sites/{domain}/redis/enable", post(redis_enable))
         .route("/nginx/sites/{domain}/redis/disable", post(redis_disable))
@@ -2910,6 +3250,22 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/clone-site", post(clone_site))
         // Environment Variables
         .route("/nginx/env/{domain}", get(get_env).put(set_env))
+}
+
+/// Hand a FastCGI cache directory to the nginx worker account. A directory nginx
+/// cannot write silently turns the cache off (every request is a MISS), so a
+/// failed chown is the caller's error, not a success message over a dead cache.
+fn chown_cache_dir(cache_dir: &str) -> Result<(), String> {
+    let (u, g) = crate::services::host_env::nginx_owner();
+    let owner = format!("{u}:{g}");
+    match safe_command_sync("chown").args([&owner, cache_dir]).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "Could not hand the cache directory {cache_dir} to {owner}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("chown could not run for {cache_dir}: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -3048,6 +3404,139 @@ mod document_root_tests {
 }
 
 #[cfg(test)]
+mod rename_journal_tests {
+    use super::RenameJournal;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch directory named for this suite, removed when the test ends.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("dockpanel-test-rename-journal-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn at(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn moves_come_back_most_recent_first() {
+        // A tree is moved, then an archive inside it is renamed: undone in the
+        // wrong order the archive would be looked for at a path that is gone.
+        let t = Scratch::new();
+        std::fs::create_dir_all(t.at("old")).unwrap();
+        std::fs::write(t.at("old/a-1.tar"), "x").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename(&t.at("old"), &t.at("new")).unwrap();
+        j.rename(&t.at("new/a-1.tar"), &t.at("new/b-1.tar")).unwrap();
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty(), "{:?}", report.stuck);
+        assert!(Path::new(&t.at("old/a-1.tar")).exists());
+        assert!(!Path::new(&t.at("new")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_move_that_failed_is_not_undone() {
+        let t = Scratch::new();
+        let mut j = RenameJournal::new("b.test");
+        assert!(j.rename(&t.at("missing"), &t.at("elsewhere")).is_err());
+        std::fs::write(t.at("elsewhere"), "someone else's").unwrap();
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert_eq!(std::fs::read_to_string(t.at("elsewhere")).unwrap(), "someone else's");
+    }
+
+    #[tokio::test]
+    async fn a_rewritten_file_gets_its_body_back_and_the_new_name_goes() {
+        let t = Scratch::new();
+        std::fs::write(t.at("new.conf"), "rewritten").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.conf"), "original", &t.at("new.conf"), None, false);
+        let report = j.undo().await;
+        assert_eq!(std::fs::read_to_string(t.at("old.conf")).unwrap(), "original");
+        assert!(!Path::new(&t.at("new.conf")).exists());
+        assert!(!report.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn what_the_new_name_held_before_is_restored_not_deleted() {
+        let t = Scratch::new();
+        std::fs::write(t.at("new.conf"), "rewritten").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.conf"), "original", &t.at("new.conf"), Some("hand-written".into()), true);
+        let report = j.undo().await;
+        assert_eq!(std::fs::read_to_string(t.at("new.conf")).unwrap(), "hand-written");
+        assert!(report.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn only_the_vhost_reports_a_restored_body() {
+        let t = Scratch::new();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.jail"), "original", &t.at("new.jail"), Some("other".into()), false);
+        assert!(!j.undo().await.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_names_the_old_domain_is_rewritten_on_the_way_and_comes_back_whole() {
+        let t = Scratch::new();
+        let body = "auth_basic_user_file /etc/nginx/htpasswd/a.test;\nlocation /x { auth_basic_user_file /etc/nginx/htpasswd/a.test; }\n";
+        std::fs::write(t.at("old.conf"), body).unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename_rewriting(&t.at("old.conf"), &t.at("new.conf"), |b| {
+            b.replace("/etc/nginx/htpasswd/a.test;", "/etc/nginx/htpasswd/b.test;")
+        })
+        .unwrap();
+        let moved = std::fs::read_to_string(t.at("new.conf")).unwrap();
+        assert_eq!(moved.matches("htpasswd/b.test;").count(), 2, "{moved}");
+        assert!(!moved.contains("htpasswd/a.test"), "{moved}");
+        assert!(!Path::new(&t.at("old.conf")).exists());
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert_eq!(std::fs::read_to_string(t.at("old.conf")).unwrap(), body);
+        assert!(!Path::new(&t.at("new.conf")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_removed_and_the_original_stays() {
+        let t = Scratch::new();
+        std::fs::create_dir_all(t.at("ssl-old")).unwrap();
+        std::fs::write(t.at("ssl-old/fullchain.pem"), "cert").unwrap();
+        super::copy_dir_shallow(&t.at("ssl-old"), &t.at("ssl-new")).unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.copied(&t.at("ssl-new"));
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert!(!Path::new(&t.at("ssl-new")).exists());
+        assert!(Path::new(&t.at("ssl-old/fullchain.pem")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_step_that_cannot_be_undone_is_named_and_the_rest_still_are() {
+        let t = Scratch::new();
+        std::fs::write(t.at("a"), "1").unwrap();
+        std::fs::write(t.at("c"), "2").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename(&t.at("a"), &t.at("b")).unwrap();
+        j.rename(&t.at("c"), &t.at("d")).unwrap();
+        // The later move's target vanishes, so its undo fails.
+        std::fs::remove_file(t.at("d")).unwrap();
+        let report = j.undo().await;
+        assert_eq!(report.stuck.len(), 1);
+        assert!(report.stuck[0].contains(&t.at("d")), "{:?}", report.stuck);
+        assert!(report.stuck_note().starts_with(" These could not be put back:"));
+        assert!(Path::new(&t.at("a")).exists());
+    }
+}
+
+#[cfg(test)]
 mod rename_pool_tests {
     use super::rename_pool_names;
 
@@ -3067,5 +3556,140 @@ mod rename_pool_tests {
         assert!(renamed.contains("unix:/run/php-fpm/b_test.sock;"));
         assert!(renamed.contains("php83/run/php-fpm/b_test.sock;"));
         assert!(renamed.contains("unix:/run/php-fpm/www.sock;"));
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::SiteConfig;
+    use crate::services::nginx::{
+        init_templates, render_site_config_with, server_aliases_in, with_server_aliases,
+    };
+
+    fn render(ssl: bool) -> String {
+        render_with(ssl, &[]).unwrap()
+    }
+
+    fn render_with(ssl: bool, aliases: &[&str]) -> Result<String, tera::Error> {
+        let cfg: SiteConfig = serde_json::from_value(serde_json::json!({
+            "runtime": "proxy", "proxy_port": 3000, "ssl": ssl,
+            "ssl_cert": if ssl { Some("/etc/ssl/a/fullchain.pem") } else { None },
+            "ssl_key": if ssl { Some("/etc/ssl/a/privkey.pem") } else { None },
+        }))
+        .unwrap();
+        render_site_config_with(&init_templates(), "a.example.com", &cfg, &names(aliases))
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_second_alias_extends_a_line_that_already_has_one() {
+        let one = with_server_aliases(&render(false), "a.example.com", &names(&["b.example.com"])).unwrap();
+        let mut now = server_aliases_in(&one, "a.example.com");
+        now.push("*.example.com".into());
+        let two = with_server_aliases(&one, "a.example.com", &now).unwrap();
+        assert!(two.contains("server_name a.example.com b.example.com *.example.com;"), "{two}");
+    }
+
+    #[test]
+    fn a_tls_vhost_is_rewritten_in_both_server_blocks_and_nothing_else_moves() {
+        let base = render(true);
+        let out = with_server_aliases(&base, "a.example.com", &names(&["b.example.com"])).unwrap();
+        assert_eq!(out.matches("server_name a.example.com b.example.com;").count(), 2);
+        assert_eq!(out.replace(" b.example.com;", ";"), base);
+    }
+
+    #[test]
+    fn removing_an_alias_touches_only_the_server_name_line() {
+        // The old text replace removed " alias" from the whole file, including
+        // other directives and longer names that merely contained it.
+        let body = "server {\n    server_name a.example.com b.example.com x.b.example.com;\n    proxy_set_header Host b.example.com ;\n}\n";
+        let mut now = server_aliases_in(body, "a.example.com");
+        now.retain(|n| n != "b.example.com");
+        let out = with_server_aliases(body, "a.example.com", &now).unwrap();
+        assert!(out.contains("server_name a.example.com x.b.example.com;"), "{out}");
+        assert!(out.contains("Host b.example.com ;"), "{out}");
+    }
+
+    #[test]
+    fn a_regenerated_vhost_keeps_the_names_read_from_the_one_it_replaces() {
+        // The replaced file's names go in as `aliases`; two renders in a row
+        // are the regeneration that used to drop them.
+        let old = with_server_aliases(&render(true), "a.example.com", &names(&["b.example.com", "*.example.com"])).unwrap();
+        let carried = server_aliases_in(&old, "a.example.com");
+        for ssl in [false, true] {
+            let out = render_with(ssl, &carried.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            assert!(out.contains("server_name a.example.com b.example.com *.example.com;"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_render_refuses_a_name_that_could_leave_the_line() {
+        for bad in ["b.example.com; return 301 http://x.example", "~^(.*)$", "*.com", "b.example.com }"] {
+            assert!(render_with(false, &[bad]).is_err(), "accepted {bad:?}");
+        }
+        let dup = render_with(false, &["b.example.com", "b.example.com", "a.example.com"]).unwrap();
+        assert!(dup.contains("server_name a.example.com b.example.com;"));
+    }
+
+    #[test]
+    fn the_names_are_read_back_from_the_file_a_render_replaces() {
+        let one = with_server_aliases(&render(true), "a.example.com", &names(&["b.example.com", "*.example.com"])).unwrap();
+        assert_eq!(server_aliases_in(&one, "a.example.com"), names(&["b.example.com", "*.example.com"]));
+    }
+
+    #[test]
+    fn a_line_that_is_not_this_domains_yields_nothing() {
+        assert!(server_aliases_in("server { server_name other.example b.example.com; }\n", "a.example.com").is_empty());
+        assert!(server_aliases_in("nothing here", "a.example.com").is_empty());
+        assert!(with_server_aliases("server { listen 80; }\n", "a.example.com", &[]).is_none());
+    }
+
+    #[test]
+    fn text_that_could_leave_the_server_name_line_is_dropped_on_read() {
+        let body = "server_name a.example.com ok.example.com ~^(.*)$ .example.com *.com a*.example.com }  a.example.com;\n";
+        assert_eq!(server_aliases_in(body, "a.example.com"), names(&["ok.example.com"]));
+    }
+
+    #[test]
+    fn the_alias_validator_takes_hosts_and_zone_wildcards_only() {
+        use crate::routes::is_valid_server_alias as ok;
+        assert!(ok("b.example.com") && ok("*.example.com") && ok("*.a.b.example.co.uk"));
+        for bad in ["", "*", "*.com", "**.example.com", "*.*.example.com", "a*.example.com",
+                    "~x.example.com", ".example.com", "b.example.com;", "a b.example.com"] {
+            assert!(!ok(bad), "accepted {bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_auth_tests {
+    use super::{root_auth_block, strip_root_auth, ROOT_AUTH_MARKER};
+
+    #[test]
+    fn the_whole_site_rule_is_server_level_not_a_second_location() {
+        let b = root_auth_block("/etc/nginx/htpasswd/a.example");
+        assert!(b.starts_with(ROOT_AUTH_MARKER));
+        assert!(b.contains("auth_basic $dp_auth_realm;"));
+        assert!(b.contains("auth_basic_user_file /etc/nginx/htpasswd/a.example;"));
+        // The vhost owns `location /`; a second one is a duplicate-location error.
+        assert!(!b.contains("location"), "{b}");
+    }
+
+    #[test]
+    fn the_acme_challenge_stays_open() {
+        let b = root_auth_block("/x");
+        assert!(b.contains(r"if ($uri ~ ^/\.well-known/acme-challenge/) { set $dp_auth_realm off; }"), "{b}");
+    }
+
+    #[test]
+    fn stripping_the_whole_site_rule_keeps_location_rules() {
+        let loc = "location /admin {\n    auth_basic \"Restricted\";\n    auth_basic_user_file /x;\n}\n";
+        let content = format!("{}{}", root_auth_block("/x"), loc);
+        assert_eq!(strip_root_auth(&content), loc);
+        assert_eq!(strip_root_auth(&root_auth_block("/x")), "");
+        assert_eq!(strip_root_auth(loc), loc);
     }
 }

@@ -5,6 +5,8 @@ import { formatDate } from "../utils/format";
 import { statusColors, runtimeLabelsDetailed as runtimeLabels } from "../constants";
 import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequisite";
 import PhpVersionPicker from "../components/PhpVersionPicker";
+import SiteAppCard from "../components/SiteAppCard";
+import SiteIsolationCard from "../components/SiteIsolationCard";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -13,6 +15,7 @@ interface Site {
   runtime: string;
   status: string;
   proxy_port: number | null;
+  app_command: string | null;
   php_version: string | null;
   ssl_enabled: boolean;
   ssl_expiry: string | null;
@@ -37,6 +40,8 @@ interface Site {
   bot_protection: string;
   sftp_enabled: boolean;
   sftp_uid: number | null;
+  isolated: boolean;
+  isolation_note: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -53,6 +58,7 @@ export default function SiteDetail() {
   const { user } = useAuth();
   /** Holds sites, cannot claim a new domain — see `domain_claim::ensure_claimable`. */
   const isClient = user?.role === "client";
+  const isAdmin = user?.role === "admin";
   const [site, setSite] = useState<Site | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -220,6 +226,9 @@ export default function SiteDetail() {
   const [newDomain, setNewDomain] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameMsg, setRenameMsg] = useState("");
+  // Outlives the rename form, which closes on success: the certificate of a
+  // renamed site still names the old domain until a new one is issued.
+  const [renameNotice, setRenameNotice] = useState("");
 
   // FastCGI Cache
   const [cacheToggling, setCacheToggling] = useState(false);
@@ -829,6 +838,11 @@ export default function SiteDetail() {
       {showRename && (
         <div className="mb-4 p-4 rounded-lg bg-dark-800 border border-dark-600">
           <h3 className="text-sm font-medium text-dark-100 mb-3">Rename Domain</h3>
+          {site.ssl_enabled && (
+            <p className="mb-3 text-xs text-warn-400">
+              This site has an SSL certificate. A rename moves it but cannot re-issue it: it keeps naming {site.domain} until you issue a new one for the new domain.
+            </p>
+          )}
           <div className="flex items-center gap-3">
             <input type="text" value={newDomain} onChange={e => setNewDomain(e.target.value)}
               placeholder="new-domain.com"
@@ -837,8 +851,10 @@ export default function SiteDetail() {
               setRenaming(true);
               setRenameMsg("");
               try {
-                await api.put(`/sites/${id}/domain`, { new_domain: newDomain });
-                setRenameMsg(`Domain renamed to ${newDomain}`);
+                const r = await api.put<{ ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
+                setRenameNotice(r?.ssl_reissue_needed
+                  ? `Domain renamed to ${newDomain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one in the SSL section below.`
+                  : `Domain renamed to ${newDomain}.`);
                 setSite(s => s ? { ...s, domain: newDomain } : s);
                 setShowRename(false);
               } catch (e) { setRenameMsg(e instanceof Error ? e.message : "Rename failed"); }
@@ -853,6 +869,15 @@ export default function SiteDetail() {
           {renameMsg && (
             <p className={`mt-2 text-xs ${renameMsg.includes("renamed") ? "text-rust-400" : "text-danger-400"}`}>{renameMsg}</p>
           )}
+        </div>
+      )}
+
+      {renameNotice && (
+        <div className={`mb-4 px-4 py-3 rounded-lg text-sm flex items-start justify-between gap-3 ${
+          renameNotice.includes("SSL certificate") ? "bg-warn-500/10 text-warn-400 border border-warn-500/20" : "bg-rust-500/10 text-rust-400 border border-rust-500/20"
+        }`}>
+          <span>{renameNotice}</span>
+          <button onClick={() => setRenameNotice("")} className="text-xs underline shrink-0">Dismiss</button>
         </div>
       )}
 
@@ -1005,7 +1030,7 @@ export default function SiteDetail() {
               </div>
             </dd>
           </div>
-          {site.proxy_port && (
+          {site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && (
             <div className="px-5 py-4 grid grid-cols-3">
               <dt className="text-sm font-medium text-dark-200">Proxy Port</dt>
               <dd className="text-sm text-dark-50 col-span-2 font-mono">{site.proxy_port}</dd>
@@ -1334,6 +1359,10 @@ export default function SiteDetail() {
           </div>
         </dl>
       </div>
+
+      {(site.runtime === "node" || site.runtime === "python") && (
+        <SiteAppCard key={site.id} site={site} onSaved={setSite} />
+      )}
 
       {/* Quick actions */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mt-6">
@@ -1746,6 +1775,8 @@ export default function SiteDetail() {
         </div>
       )}
 
+      {site.status === "active" && <SiteIsolationCard key={site.id} site={site} onChanged={setSite} />}
+
       {/* SFTP Access */}
       {site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
@@ -1759,9 +1790,9 @@ export default function SiteDetail() {
           </div>
           <div className="p-5 space-y-4">
             <p className="text-sm text-dark-200">
-              Gives this site its own Linux account, chrooted to its own files — nothing outside this
-              site is ever reachable over the connection. Enabling it re-owns the site's existing
-              content directory; this only happens once, when you click Enable.
+              A password login for this site's own account, chrooted to its own files — nothing outside
+              this site is reachable over the connection. On a site that has no account yet, enabling it
+              creates one and re-owns the site's content directory.
             </p>
             {site.sftp_enabled && site.sftp_uid != null && (
               <div className="grid grid-cols-2 gap-3 text-xs font-mono">
@@ -2708,7 +2739,7 @@ export default function SiteDetail() {
                     type="text"
                     value={newAlias}
                     onChange={(e) => setNewAlias(e.target.value)}
-                    placeholder="www.example.com"
+                    placeholder={isAdmin ? "www.example.com or *.example.com" : "www.example.com"}
                     className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
                   />
                 </div>

@@ -14,6 +14,7 @@ pub mod dashboard;
 pub mod oauth;
 pub mod crons;
 pub mod databases;
+pub mod external_db_servers;
 pub mod deploy;
 pub mod dns;
 pub mod docker_apps;
@@ -36,6 +37,7 @@ pub mod settings;
 pub mod stacks;
 pub mod staging;
 pub mod sites;
+pub mod site_isolation;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1120,10 +1122,16 @@ pub fn router() -> Router<AppState> {
         // — without it an admin who hands a site to a client cannot see the row
         // again, and the Transfer control lives on a page that then 404s them.
         .route("/api/admin/sites", get(sites::list_for_admin))
+        .route(
+            "/api/admin/sites/isolate",
+            get(site_isolation::isolate_all_status).post(site_isolation::isolate_all),
+        )
+        .route("/api/sites/{id}/isolate", post(site_isolation::isolate))
         .route("/api/sites/{id}", get(sites::get_one).delete(sites::remove))
         .route("/api/sites/{id}/provision-log", get(sites::provision_log))
         .route("/api/sites/{id}/php", put(sites::switch_php))
         .route("/api/sites/{id}/runtime", put(sites::switch_runtime))
+        .route("/api/sites/{id}/app", get(sites::app_status).put(sites::update_app))
         .route("/api/sites/{id}/limits", put(sites::update_limits))
         .route("/api/sites/{id}/bandwidth-usage", get(sites::bandwidth_usage))
         .route("/api/sites/{id}/domain", put(sites::rename_domain))
@@ -1190,6 +1198,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/terminal/share", post(terminal::share_output))
         .route("/api/terminal/shares", get(terminal::list_shares))
         .route("/api/terminal/share/{id}", delete(terminal::revoke_share))
+        // External database servers (GH #225)
+        .route("/api/external-db-servers", get(external_db_servers::list).post(external_db_servers::create))
+        .route("/api/external-db-servers/{id}", put(external_db_servers::update).delete(external_db_servers::remove))
+        .route("/api/external-db-servers/{id}/test", post(external_db_servers::test_connection))
         // Databases
         .route("/api/databases", get(databases::list).post(databases::create))
         .route("/api/databases/{id}", delete(databases::remove))
@@ -1245,7 +1257,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/apps/{container_id}/shell-info", get(docker_apps::shell_info))
         .route("/api/apps/{container_id}/exec", post(docker_apps::exec_command))
         .route("/api/apps/{container_id}/ollama/models", get(docker_apps::ollama_list_models))
-        .route("/api/apps/{container_id}/ollama/pull", post(docker_apps::ollama_pull_model))
+        .route("/api/apps/{container_id}/ollama/pull", post(docker_apps::ollama_pull_model).get(docker_apps::ollama_pull_status))
         .route("/api/apps/{container_id}/ollama/delete", post(docker_apps::ollama_delete_model))
         .route("/api/apps/{container_id}/volumes", get(docker_apps::container_volumes))
         .route("/api/apps/{container_id}/snapshot", post(docker_apps::snapshot_container))
@@ -1396,11 +1408,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/dns/zones/{id}/records/{record_id}", put(dns::update_record).delete(dns::delete_record))
         .route("/api/dns/propagation", post(dns::check_propagation))
         .route("/api/dns/health-check", post(dns::dns_health_check))
-        .route("/api/dns/zones/{id}/dnssec", get(dns::dnssec_status))
+        .route("/api/dns/zones/{id}/dnssec", get(dns::dnssec_status).put(dns::update_dnssec))
         .route("/api/dns/zones/{id}/changelog", get(dns::dns_changelog))
         .route("/api/dns/zones/{id}/analytics", get(dns::dns_analytics))
         .route("/api/dns/zones/{id}/cf/settings", get(dns::cf_zone_settings).put(dns::cf_update_setting))
         .route("/api/dns/zones/{id}/cf/cache/purge", post(dns::cf_purge_cache))
+        .route("/api/dns/zones/{id}/pdns/transfers", get(dns::pdns_get_transfers).put(dns::pdns_update_transfers))
+        .route("/api/dns/zones/{id}/pdns/notify", post(dns::pdns_notify))
         // WordPress Toolkit
         .route("/api/wordpress/sites", get(wordpress::all_wp_sites))
         .route("/api/wordpress/bulk-update", post(wordpress::bulk_update))
@@ -1670,6 +1684,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/services/install/composer", post(system::install_composer))
         .route("/api/services/install/sshpass", post(system::install_sshpass))
         .route("/api/services/install/waf", post(system::install_waf))
+        .route("/api/services/upgrade/waf-rules", post(system::upgrade_waf_rules))
         .route("/api/services/install/cloudflared", post(system::install_cloudflared))
         .route("/api/services/install/{install_id}/log", get(system::install_log))
         // Service uninstallers
@@ -1729,10 +1744,6 @@ pub fn router() -> Router<AppState> {
         // Mail: TLS Enforcement
         .route("/api/mail/tls/status", get(mail::tls_status))
         .route("/api/mail/tls/enforce", post(mail::tls_enforce))
-        // Traefik Reverse Proxy
-        .route("/api/traefik/install", post(system::traefik_install))
-        .route("/api/traefik/uninstall", post(system::traefik_uninstall))
-        .route("/api/traefik/status", get(system::traefik_status))
         // Agent Diagnostics proxy
         .route("/api/agent/diagnostics", get(system::diagnostics))
         .route("/api/agent/diagnostics/fix", post(system::diagnostics_fix))

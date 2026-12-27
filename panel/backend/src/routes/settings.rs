@@ -42,7 +42,6 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "oauth_github_client_id", "oauth_github_client_secret",
     "oauth_gitlab_client_id", "oauth_gitlab_client_secret",
     "oauth_auto_create", "hide_branding",
-    "reverse_proxy",
     // Gap #70: Customizable notification templates
     "notif_template_email", "notif_template_slack",
     "notif_template_discord", "notif_template_webhook",
@@ -51,7 +50,7 @@ pub const ALLOWED_KEYS: &[&str] = &[
     // Registration + approval gates (read by routes/auth.rs)
     "self_registration_enabled", "security_approval_required",
     // Security toggles (read by services/security_hardening.rs)
-    "security_geo_alert_enabled", "security_session_recording",
+    "security_geo_alert_enabled", "security_geo_lookup_enabled", "security_session_recording",
     "security_db_backup_enabled", "security_canary_enabled",
     "security_lockdown_threshold", "security_lockdown_window_minutes",
     "security_site_rate_limit",

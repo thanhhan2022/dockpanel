@@ -2,7 +2,7 @@
 //!
 //! Creates a per-site systemd service that runs the app, proxied by nginx.
 
-use crate::safe_cmd::safe_command_sync;
+use crate::safe_cmd::{safe_command, safe_command_sync};
 
 use super::command_filter;
 
@@ -76,6 +76,149 @@ fn without_environment_file(unit: &str) -> Option<String> {
     Some(out)
 }
 
+/// `unit` with its `User=`/`Group=` lines naming `user`/`group`, or `None`
+/// when it already runs as them (or has no such lines).
+fn with_run_user(unit: &str, user: &str, group: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(unit.len());
+    for line in unit.lines() {
+        let want = match line.split_once('=') {
+            Some(("User", v)) if v != user => Some(format!("User={user}")),
+            Some(("Group", v)) if v != group => Some(format!("Group={group}")),
+            _ => None,
+        };
+        match want {
+            Some(l) => {
+                changed = true;
+                out.push_str(&l);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    changed.then_some(out)
+}
+
+/// Make `domain`'s running app use `user:group`, as `create_app_service` does
+/// for a new one: SFTP enable/disable moves the site's files to another
+/// account, and a unit left on the old one either cannot read them or, after
+/// the account is deleted, crash-loops on `Restart=always`. Rewrites the unit
+/// and restarts it only if it is running. `Ok(false)` when there is no unit of
+/// this domain's or it already runs as `user:group`.
+pub fn set_run_user(domain: &str, user: &str, group: &str) -> Result<bool, String> {
+    let Some(svc) = owned_service_name(domain) else { return Ok(false) };
+    let unit_path = format!("/etc/systemd/system/{svc}.service");
+    let unit = std::fs::read_to_string(&unit_path).map_err(|e| format!("{unit_path}: {e}"))?;
+    let Some(new) = with_run_user(&unit, user, group) else { return Ok(false) };
+    std::fs::write(&unit_path, new).map_err(|e| format!("{unit_path}: {e}"))?;
+    for args in [vec!["daemon-reload"], vec!["try-restart", svc.as_str()]] {
+        let out = safe_command_sync("systemctl")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("systemctl {args:?}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    tracing::info!("App service {svc} now runs as {user}:{group}");
+    Ok(true)
+}
+
+/// A unit's text with every place it names `old`'s site spelled for `new`: the
+/// paths under `/var/www`, the description and the journal identifier. A path is
+/// only taken when `old` ends there, so renaming `a.com` leaves `/var/www/a.com.au`
+/// alone.
+fn with_domain(unit: &str, old: &str, new: &str) -> String {
+    let (old_path, new_path) = (format!("/var/www/{old}"), format!("/var/www/{new}"));
+    let (old_svc, new_svc) = (service_name(old), service_name(new));
+    let mut out = String::with_capacity(unit.len() + 16);
+    for line in unit.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n');
+        let eol = &line[bare.len()..];
+        if bare == format!("Description=DockPanel App: {old}") {
+            out.push_str(&format!("Description=DockPanel App: {new}{eol}"));
+        } else if bare == format!("SyslogIdentifier={old_svc}") {
+            out.push_str(&format!("SyslogIdentifier={new_svc}{eol}"));
+        } else {
+            let mut rest = bare;
+            while let Some(at) = rest.find(&old_path) {
+                let after = &rest[at + old_path.len()..];
+                out.push_str(&rest[..at]);
+                if after.is_empty() || after.starts_with(|c: char| c == '/' || c.is_whitespace()) {
+                    out.push_str(&new_path);
+                } else {
+                    out.push_str(&old_path);
+                }
+                rest = after;
+            }
+            out.push_str(rest);
+            out.push_str(eol);
+        }
+    }
+    out
+}
+
+/// Is `domain`'s own app unit running now? Read it BEFORE anything that can kill
+/// the app: moving an SFTP account kills every process of the account.
+pub fn app_service_running(domain: &str) -> bool {
+    let Some(svc) = owned_service_name(domain) else { return false };
+    safe_command_sync("systemctl")
+        .args(["is-active", "--quiet", &svc])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Move the app unit of a renamed site to its new name: the unit is named after
+/// the domain and points at `/var/www/{domain}`, which the rename has just moved,
+/// so left alone it crash-loops on a directory that is gone. Writes the new unit,
+/// removes the old one and starts the new one only when `start` (the old one was
+/// running when the rename began; a disabled site stays stopped). The old unit is
+/// always stopped first: `Restart=always` may have brought it back after the
+/// account move killed it. `Ok(false)` when `old` has no unit of its own.
+pub fn rename_app_service(old: &str, new: &str, start: bool) -> Result<bool, String> {
+    let Some(old_svc) = owned_service_name(old) else { return Ok(false) };
+    let new_svc = service_name(new);
+    let old_path = format!("/etc/systemd/system/{old_svc}.service");
+    let new_path = format!("/etc/systemd/system/{new_svc}.service");
+    // `a.b.com` and `a-b.com` share one unit name, and that is no collision when
+    // it is this site's own unit being rewritten in place.
+    if new_svc != old_svc
+        && std::path::Path::new(&new_path).exists()
+        && crate::services::ownership::systemd_unit(&new_path, new).may_delete() == false
+    {
+        return Err(format!("{new_path} already runs another domain"));
+    }
+    let unit = std::fs::read_to_string(&old_path).map_err(|e| format!("{old_path}: {e}"))?;
+    let systemctl = |args: &[&str]| -> Result<std::process::Output, String> {
+        safe_command_sync("systemctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("systemctl {args:?}: {e}"))
+    };
+    systemctl(&["stop", &old_svc])?;
+    std::fs::write(&new_path, with_domain(&unit, old, new))
+        .map_err(|e| format!("{new_path}: {e}"))?;
+    if new_svc != old_svc {
+        systemctl(&["disable", &old_svc])?;
+        std::fs::remove_file(&old_path).map_err(|e| format!("{old_path}: {e}"))?;
+    }
+    let out = systemctl(&["daemon-reload"])?;
+    if !out.status.success() {
+        return Err(format!("daemon-reload: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let start_args: &[&str] = if start { &["enable", "--now", &new_svc] } else { &["enable", &new_svc] };
+    let out = systemctl(start_args)?;
+    if !out.status.success() {
+        return Err(format!("systemctl {start_args:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    tracing::info!("App service {old_svc} moved to {new_svc}");
+    Ok(true)
+}
+
 /// Rewrite app units made by earlier versions, and restart the running ones:
 /// a process started the old way still holds whatever PID1 loaded into it.
 pub fn migrate_env_file_units() -> Result<usize, String> {
@@ -109,6 +252,106 @@ pub fn migrate_env_file_units() -> Result<usize, String> {
         }
     }
     Ok(changed.len())
+}
+
+/// A python app's packages live in the venv its owner makes in the site folder,
+/// so `gunicorn` and `python3` have to be looked up there first. A folder that
+/// does not exist is skipped by the lookup.
+fn unit_path_line(site_dir: &str, runtime: &str) -> String {
+    if runtime != "python" {
+        return String::new();
+    }
+    format!(
+        "Environment=PATH={site_dir}/venv/bin:/usr/local/sbin:/usr/local/bin:\
+         /usr/sbin:/usr/bin:/sbin:/bin\n"
+    )
+}
+
+/// The folders the site's user needs to write in, directly under the site
+/// folder: where a package install puts its files, and `data/` for what the app
+/// itself keeps (a sqlite file, uploads). The folder stays root's, so these are
+/// the only places the app and the site terminal can create files.
+fn app_writable_dirs(runtime: &str) -> &'static [&'static str] {
+    match runtime {
+        "node" => &["node_modules", ".npm", "data"],
+        "python" => &["venv", "data"],
+        _ => &[],
+    }
+}
+
+/// What a site's app is doing now, and what it has said since its unit was last
+/// written.
+#[derive(serde::Serialize)]
+pub struct AppStatus {
+    /// `none` (no unit), `running` (up and answering on its port),
+    /// `not_listening` (up, nothing answers on the port) or `stopped`.
+    pub state: &'static str,
+    pub log: Vec<String>,
+}
+
+/// Longest `wait` in [`app_status`].
+const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// `Type=simple` reports a start as soon as the process is forked, so a command
+/// that dies at once still "started". With `wait`, give the app time to answer
+/// or to die before saying which it did.
+pub async fn app_status(domain: &str, port: u16, wait: bool) -> AppStatus {
+    let Some(svc) = owned_service_name(domain) else {
+        return AppStatus { state: "none", log: Vec::new() };
+    };
+    let deadline = tokio::time::Instant::now() + if wait { STARTUP_WAIT } else { std::time::Duration::ZERO };
+    let mut first = true;
+    let state = loop {
+        let active = safe_command("systemctl")
+            .args(["is-active", &svc])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if active == "active" && port_answers(port).await {
+            break "running";
+        }
+        // Past the first look, anything but `active` is a process that exited.
+        let died = active != "active" && !first;
+        if died || tokio::time::Instant::now() >= deadline {
+            break if active == "active" { "not_listening" } else { "stopped" };
+        }
+        first = false;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    AppStatus { state, log: app_log(&svc).await }
+}
+
+async fn port_answers(port: u16) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
+/// The app's own output (not systemd's notes about it). Only since the unit was
+/// written: a unit name outlives a site, and an earlier site's log is not this
+/// owner's to read.
+async fn app_log(svc: &str) -> Vec<String> {
+    let since = std::fs::metadata(format!("/etc/systemd/system/{svc}.service"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let Some(since) = since else { return Vec::new() };
+    let since = format!("--since=@{}", since.as_secs());
+    let out = safe_command("journalctl")
+        .args(["-q", "--no-pager", "-o", "cat", "-n", "30", "-u", svc, "-t", svc, &since])
+        .output()
+        .await;
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.chars().take(500).collect())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Create and start a systemd service for an app.
@@ -178,6 +421,7 @@ pub fn create_app_service(
         Some(u) if u.name != web_user => (u.name, u.group),
         _ => (web_user.to_string(), web_user.to_string()),
     };
+    let path_line = unit_path_line(&site_dir, runtime);
     let unit = format!(
         r#"[Unit]
 Description=DockPanel App: {domain}
@@ -194,7 +438,7 @@ RestartSec=5
 Environment=PORT={port}
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
-
+{path_line}
 # Resource limits
 MemoryMax=512M
 CPUQuota=100%
@@ -257,6 +501,14 @@ WantedBy=multi-user.target
 
     // Create working directory if it doesn't exist
     std::fs::create_dir_all(&working_dir).ok();
+    // The site folder itself stays root's (an SFTP chroot needs that, and it keeps
+    // the app from moving a root-owned `.git`), so its owner cannot make these:
+    // make them here and the handover below gives them away.
+    for dir in app_writable_dirs(runtime) {
+        if let Err(e) = std::fs::create_dir_all(format!("{site_dir}/{dir}")) {
+            tracing::warn!("Could not create {site_dir}/{dir}: {e}");
+        }
+    }
     // Set ownership — everything except `.git`, which stays root's. A git-deployed
     // Node/Python app runs this on every (re)create; handing `.git` to www-data
     // gives the app `config`/`hooks/` that `deploy.rs::clone_or_pull` runs as root
@@ -270,10 +522,20 @@ WantedBy=multi-user.target
         .output()
         .map_err(|e| format!("daemon-reload failed: {e}"))?;
 
-    safe_command_sync("systemctl")
-        .args(["enable", "--now", &svc])
-        .output()
-        .map_err(|e| format!("Failed to start service: {e}"))?;
+    // `restart`, not `enable --now`: the latter leaves a running unit alone, so a
+    // changed start command or port would be written and never applied.
+    for verb in ["enable", "restart"] {
+        let out = safe_command_sync("systemctl")
+            .args([verb, svc.as_str()])
+            .output()
+            .map_err(|e| format!("Failed to {verb} service: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl {verb} {svc}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
 
     tracing::info!("App service created and started: {svc} (port={port}, runtime={runtime})");
     Ok(())
@@ -330,6 +592,36 @@ pub fn remove_app_service(domain: &str) -> Result<(), String> {
 
 
 #[cfg(test)]
+mod path_line_tests {
+    use super::unit_path_line;
+
+    #[test]
+    fn only_python_looks_in_the_venv_first() {
+        let line = unit_path_line("/var/www/a.test", "python");
+        assert!(line.starts_with("Environment=PATH=/var/www/a.test/venv/bin:/usr/local/sbin:"));
+        assert!(line.ends_with(":/bin\n"));
+        // A space would split the line into a second variable.
+        assert!(!line.contains(' '));
+        assert_eq!(unit_path_line("/var/www/a.test", "node"), "");
+    }
+}
+
+#[cfg(test)]
+mod writable_dirs_tests {
+    use super::app_writable_dirs;
+
+    #[test]
+    fn node_and_python_get_their_packages_dir_and_data() {
+        assert_eq!(app_writable_dirs("node"), ["node_modules", ".npm", "data"]);
+        assert_eq!(app_writable_dirs("python"), ["venv", "data"]);
+        // A site that is not a managed process gets nothing made for it.
+        for runtime in ["php", "static", "proxy"] {
+            assert!(app_writable_dirs(runtime).is_empty(), "{runtime}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod env_file_migration_tests {
     use super::without_environment_file;
 
@@ -344,5 +636,56 @@ mod env_file_migration_tests {
         ));
         assert!(new.contains("Environment=PORT=5000\n"));
         assert_eq!(without_environment_file(&new), None, "second run changes nothing");
+    }
+}
+
+#[cfg(test)]
+mod run_user_tests {
+    use super::with_run_user;
+
+    const UNIT: &str = "[Service]\nType=simple\nUser=www-data\nGroup=www-data\nExecStart=node a.js\nEnvironment=USER=x\n";
+
+    #[test]
+    fn user_and_group_lines_change_and_nothing_else() {
+        let new = with_run_user(UNIT, "sftp30001", "sftpg30001").unwrap();
+        assert_eq!(
+            new,
+            "[Service]\nType=simple\nUser=sftp30001\nGroup=sftpg30001\nExecStart=node a.js\nEnvironment=USER=x\n"
+        );
+    }
+
+    #[test]
+    fn a_unit_already_running_as_them_is_left_alone() {
+        assert_eq!(with_run_user(UNIT, "www-data", "www-data"), None);
+    }
+
+    #[test]
+    fn a_unit_without_user_lines_is_left_alone() {
+        assert_eq!(with_run_user("[Service]\nExecStart=x\n", "a", "b"), None);
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::with_domain;
+
+    const UNIT: &str = "[Unit]\nDescription=DockPanel App: a.com\n[Service]\nUser=sftp1\nWorkingDirectory=/var/www/a.com\nExecStart=/usr/local/bin/dockpanel-agent --env /var/www/a.com/.env -- node /var/www/a.com/server.js\nReadWritePaths=/var/www/a.com\nSyslogIdentifier=dockpanel-app-a-com\n";
+
+    #[test]
+    fn every_place_a_unit_names_its_site_follows_the_rename() {
+        let out = with_domain(UNIT, "a.com", "b.org");
+        assert!(out.contains("Description=DockPanel App: b.org\n"));
+        assert!(out.contains("WorkingDirectory=/var/www/b.org\n"));
+        assert!(out.contains("--env /var/www/b.org/.env -- node /var/www/b.org/server.js\n"));
+        assert!(out.contains("ReadWritePaths=/var/www/b.org\n"));
+        assert!(out.contains("SyslogIdentifier=dockpanel-app-b-org\n"));
+        assert!(!out.contains("a.com") && !out.contains("a-com"));
+        assert!(out.contains("User=sftp1\n"));
+    }
+
+    #[test]
+    fn a_longer_domain_sharing_the_prefix_is_left_alone() {
+        let unit = "ExecStart=x /var/www/a.com.au/f /var/www/a.com\n";
+        assert_eq!(with_domain(unit, "a.com", "b.org"), "ExecStart=x /var/www/a.com.au/f /var/www/b.org\n");
     }
 }

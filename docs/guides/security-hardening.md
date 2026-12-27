@@ -64,6 +64,18 @@ dockpanel security firewall allow 8080/tcp
 dockpanel security firewall deny 3306/tcp from 0.0.0.0/0
 ```
 
+## WAF rules (OWASP Core Rule Set)
+
+Turning the WAF on (Settings → Services → WAF) installs ModSecurity and the OWASP Core Rule Set. The card shows the installed rule version, for example `CRS 4.25.2`.
+
+Each DockPanel release carries one pinned rule version, from one minor line, so a rule update is a patch fix and not a different rule set. When the installed rules are older than that, the card says so and offers **Update rules**:
+
+1. The new rules are downloaded and checked against their SHA-256.
+2. They are swapped in and nginx has to parse and reload them.
+3. If nginx refuses, the old rules and the old site configs are put back and the error is shown.
+
+The update never runs on its own. A new rule set can block requests that a site in prevention mode allowed before, so check the WAF event log after updating. Rules from an older install in `/etc/modsecurity/crs` are not deleted: the site configs are pointed at `/etc/modsecurity/dockpanel-crs`, and the old folder stays as it was.
+
 ## Fail2Ban
 
 Fail2Ban monitors log files for repeated authentication failures and bans offending IPs.
@@ -225,7 +237,7 @@ Each action is logged in the activity log. Ensure you have an SSH key configured
 **Security** > **Login Audit** shows recent login attempts for both the panel and SSH:
 
 - **Panel logins**: Successful and failed attempts with IP, timestamp, and user agent
-- **SSH logins**: Parsed from `auth.log` on the server by the agent
+- **SSH logins**: Parsed by the agent from `auth.log` (`secure` on the RHEL family), or from the system journal where no syslog daemon writes that file (the Debian 13 default, and some Debian 12 cloud images)
 
 ## Auto-Fix
 
@@ -364,6 +376,10 @@ The panel decides per session and tells the agent inside the signed connection t
 ### Geo-IP Login Alerts
 
 When enabled, DockPanel alerts admins when a login or registration occurs from a new IP address, especially from VPN, proxy, or datacenter IPs. Configure in **Settings** > **Account** > **Security Hardening** section.
+
+**What leaves the server.** To name the country, city and provider, the panel sends each signed-in or registering public IP address to `ip-api.com`. Its free tier answers over plain HTTP only, so the address (and the answer) is visible to anyone on the network path, and the VPN/proxy/datacenter flag is whatever ip-api reports. Private, loopback, link-local and CGNAT addresses (IPv4 and IPv6) are never sent. Nothing else is sent: no email, no cookie, no panel name.
+
+To keep addresses on the server, switch **Geo-IP Lookup** off in the same section. Alerts for a new address then still fire, with the location shown as "unknown" and without the VPN/proxy flag, and the audit log records the address without a location. The same happens for a single login when ip-api does not answer. **Geo-IP Login Alerts** is the separate switch for the alerts themselves.
 
 ### Registration Approval Mode
 

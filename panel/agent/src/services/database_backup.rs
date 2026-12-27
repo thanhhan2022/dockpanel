@@ -6,6 +6,26 @@ use super::backups::{BackupInfo, compute_file_sha256};
 
 const BACKUP_DIR: &str = "/var/backups/dockpanel/databases";
 
+/// Create a database's dump directory root-only. A dump is the whole database, and
+/// the directory was created at the umask with no chmod, so its protection rested on
+/// a parent directory that only `setup.sh` locks down. A chmod that fails is an
+/// error: no dump is taken into a directory that stays open.
+pub(crate) fn create_dump_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Cannot restrict the backup directory to root: {e}"))
+}
+
+/// Open a dump file owner-only FROM CREATION, so the data is never readable at the
+/// umask while it streams in.
+pub(crate) fn dump_open_options() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true).mode(0o600);
+    o
+}
+
 /// Validate backup filename (prevent path traversal).
 fn is_safe_filename(name: &str) -> bool {
     !name.is_empty()
@@ -15,7 +35,7 @@ fn is_safe_filename(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-fn backup_dir(db_name: &str) -> PathBuf {
+pub(crate) fn backup_dir(db_name: &str) -> PathBuf {
     PathBuf::from(format!("{BACKUP_DIR}/{db_name}"))
 }
 
@@ -178,8 +198,7 @@ pub async fn dump_mysql(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.sql.gz");
@@ -225,7 +244,7 @@ pub async fn dump_mysql(
     let write_handle = tokio::spawn(async move {
         
         let mut reader = gzip_stdout;
-        let mut file = tokio::fs::File::create(&filepath_clone).await?;
+        let mut file = tokio::fs::OpenOptions::from(dump_open_options()).open(&filepath_clone).await?;
         tokio::io::copy(&mut reader, &mut file).await?;
         file.flush().await?;
         Ok::<_, std::io::Error>(())
@@ -298,8 +317,7 @@ pub async fn dump_postgres(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.sql.gz");
@@ -344,7 +362,7 @@ pub async fn dump_postgres(
     let filepath_clone = filepath.clone();
     let write_handle = tokio::spawn(async move {
         let mut reader = gzip_stdout;
-        let mut file = tokio::fs::File::create(&filepath_clone).await?;
+        let mut file = tokio::fs::OpenOptions::from(dump_open_options()).open(&filepath_clone).await?;
         tokio::io::copy(&mut reader, &mut file).await?;
         file.flush().await?;
         Ok::<_, std::io::Error>(())
@@ -412,8 +430,7 @@ pub async fn dump_mongo(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.archive.gz");
@@ -428,7 +445,7 @@ pub async fn dump_mongo(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         async {
-            let file = std::fs::File::create(&filepath)
+            let file = dump_open_options().open(&filepath)
                 .map_err(|e| format!("Failed to create dump file: {e}"))?;
             let child = safe_command("docker")
                 .args([
@@ -550,16 +567,21 @@ pub async fn restore_mysql(
             // Fail the restore if decompression did not complete cleanly — a truncated
             // .gz that ends on a statement boundary otherwise imports partially and the
             // mysql client exits 0 (EOF-as-success).
-            let gunzip_status = gunzip_child.wait().await
+            // Wait on both at once, so the client's stdout/stderr pipes are
+            // drained while gunzip still feeds it (waiting on gunzip first
+            // deadlocks once the client's output fills the 64KB pipe).
+            let (gunzip_status, docker_output) =
+                tokio::join!(gunzip_child.wait(), docker_child.wait_with_output());
+            let gunzip_status = gunzip_status
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
-            let docker_output = docker_child.wait_with_output().await
+            let docker_output = docker_output
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
-            if !gunzip_status.success() {
+            if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("MySQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
-                let stderr = stderr.trim();
+                let stderr = client_failure_text(&docker_output);
+                let stderr = stderr.as_str();
                 // Never report a bare "restore failed:" with nothing after it —
                 // a failure with no reason is unactionable, and this path can
                 // fail with empty stderr (e.g. the client binary is missing and
@@ -581,6 +603,42 @@ pub async fn restore_mysql(
     result?;
     tracing::info!("MySQL database {db_name} restored from {filepath}");
     Ok(())
+}
+
+/// What a failed `docker exec -i <client>` said, for the caller to read.
+///
+/// Measured on docker 29: when the runtime cannot start the client at all
+/// ("OCI runtime exec failed: ... executable file not found"), the attached
+/// `exec -i` session carries that sentence on STDOUT and leaves stderr empty
+/// (exit 126). Reading stderr alone reported a restore into a container
+/// without its client as "exited with 126 and produced no error output".
+pub(crate) fn client_failure_text(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    if !err.is_empty() {
+        return err.to_string();
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Decide whether a restore failure is the archive's fault.
+///
+/// The restore pipes `gunzip -c` into the DB client. When the client fails early
+/// (a SQL error, bad credentials) it closes stdin and gunzip dies of SIGPIPE, so a
+/// non-zero gunzip status alone does NOT mean the archive is bad; reporting it as
+/// "corrupt archive" hid the client's real error. Blame the archive when gunzip
+/// failed for its own reasons (truncated/corrupt data, exit 1), or when the client
+/// reported success yet gunzip did not finish (the import was partial).
+pub(crate) fn archive_to_blame(gunzip: std::process::ExitStatus, client_ok: bool) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGPIPE: i32 = 13;
+    if gunzip.success() {
+        false
+    } else if client_ok {
+        true
+    } else {
+        gunzip.signal() != Some(SIGPIPE)
+    }
 }
 
 /// Restore a PostgreSQL database from a backup file.
@@ -636,15 +694,20 @@ pub async fn restore_postgres(
             // A truncated/corrupt .gz makes gunzip exit non-zero while psql sees a clean
             // EOF at a statement boundary and exits 0 — the classic EOF-as-success trap.
             // Fail the restore if decompression did not complete cleanly.
-            let gunzip_status = gunzip_child.wait().await
+            // Wait on both at once, so the client's stdout/stderr pipes are
+            // drained while gunzip still feeds it (waiting on gunzip first
+            // deadlocks once the client's output fills the 64KB pipe).
+            let (gunzip_status, docker_output) =
+                tokio::join!(gunzip_child.wait(), docker_child.wait_with_output());
+            let gunzip_status = gunzip_status
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
-            let docker_output = docker_child.wait_with_output().await
+            let docker_output = docker_output
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
-            if !gunzip_status.success() {
+            if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("PostgreSQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
+                let stderr = client_failure_text(&docker_output);
                 return Err(format!("PostgreSQL restore failed: {stderr}"));
             }
             Ok(())
@@ -701,16 +764,25 @@ pub async fn restore_mongo(
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         async {
-            write_handle.await
+            // A client that dies early closes stdin, so the copy fails with a broken
+            // pipe. That is the symptom, not the cause: read the client's own verdict
+            // first and report the write error only when the client has none.
+            let wrote = write_handle.await
                 .map_err(|e| format!("write task error: {e}"))?
-                .map_err(|e| format!("stdin write error: {e}"))?;
+                .map_err(|e| format!("stdin write error: {e}"));
             let docker_output = docker_child.wait_with_output().await
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
+                let stderr = client_failure_text(&docker_output);
+                if stderr.is_empty() {
+                    return Err(wrote.err().unwrap_or_else(|| format!(
+                        "MongoDB restore failed: mongorestore exited with {} and produced no error output",
+                        docker_output.status
+                    )));
+                }
                 return Err(format!("MongoDB restore failed: {stderr}"));
             }
-            Ok(())
+            wrote
         }
     )
     .await
@@ -883,6 +955,64 @@ pub fn get_backup_path(db_name: &str, filename: &str) -> Result<String, String> 
 mod tests {
     use super::*;
 
+    /// The real pipeline: a consumer that quits early must not make a healthy
+    /// archive look corrupt; a truncated archive must still be reported as such.
+    #[tokio::test]
+    async fn early_exit_consumer_vs_truncated_archive_with_real_gunzip() {
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("dockpanel-test-gz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = dir.join("full.sql.gz");
+        let cut = dir.join("cut.sql.gz");
+        let mk = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("seq 1 3000000 | gzip -c > {f} && head -c 100000 {f} > {c}",
+                f = full.display(), c = cut.display()))
+            .status().unwrap();
+        assert!(mk.success());
+        // (file, consumer, archive is to blame): the consumer either quits after 10
+        // bytes (psql erroring on its first statement) or drains the whole stream.
+        let early = "head -c 10 >/dev/null; exit 3";
+        let drain = "cat >/dev/null; exit 3";
+        for (file, consumer_cmd, consumer_ok_expected_blame) in
+            [(&full, early, false), (&cut, drain, true)]
+        {
+            let mut gz = tokio::process::Command::new("gunzip")
+                .args(["-c"]).arg(file)
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let out = gz.stdout.take().unwrap().into_owned_fd().unwrap();
+            let consumer = tokio::process::Command::new("sh")
+                .args(["-c", consumer_cmd])
+                .stdin(out).status().await.unwrap();
+            let gz_status = gz.wait().await.unwrap();
+            assert!(!consumer.success());
+            let blame = archive_to_blame(gz_status, false);
+            assert_eq!(blame, consumer_ok_expected_blame, "{file:?}: gunzip status {gz_status:?}");
+        }
+        for f in [&full, &cut] {
+            std::fs::remove_file(f).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn client_error_is_not_blamed_on_the_archive() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let ok = ExitStatus::from_raw(0);
+        let sigpipe = ExitStatus::from_raw(13); // killed by signal 13
+        let exit1 = ExitStatus::from_raw(1 << 8); // gunzip: unexpected end of file
+        // psql failed early, gunzip died of SIGPIPE: show psql's error
+        assert!(!archive_to_blame(sigpipe, false));
+        // truncated archive: gunzip's own failure wins
+        assert!(archive_to_blame(exit1, false));
+        assert!(archive_to_blame(exit1, true));
+        // client said OK but gunzip did not finish: partial import
+        assert!(archive_to_blame(sigpipe, true));
+        assert!(!archive_to_blame(ok, false));
+        assert!(!archive_to_blame(ok, true));
+    }
+
     #[test]
     fn only_what_the_certificate_authority_said_is_marked() {
         use crate::services::ssl::CA_DECLINED;
@@ -1046,5 +1176,37 @@ mod tests {
         // ⚠ It must NOT claim .enc forms are importable — the panel refuses those, and
         // two sentences on one screen disagreeing is worse than either alone.
         assert!(!other.contains(".enc"), "must not advertise .enc as importable: {other}");
+    }
+
+    // Needs docker and a running container named dockpanel-test-mongo without
+    // mongorestore (e.g. alpine:3 sleep): run by hand with --ignored.
+    #[tokio::test]
+    #[ignore]
+    async fn mongo_restore_reports_the_clients_error_not_a_broken_pipe() {
+        let f = std::env::temp_dir().join("dockpanel-test-mongo-big.archive.gz");
+        std::fs::write(&f, vec![7u8; 3_000_000]).unwrap();
+        let r = restore_mongo("dockpanel-test-mongo", "probe", f.to_str().unwrap()).await;
+        std::fs::remove_file(&f).ok();
+        let e = r.unwrap_err();
+        assert!(e.contains("MongoDB restore failed") && !e.contains("Broken pipe"), "{e}");
+        assert!(e.contains("executable file not found"), "{e}");
+    }
+
+    // Same container: the sql clients are missing too, and their restores must
+    // name that instead of "exited with 126 and produced no error output".
+    #[tokio::test]
+    #[ignore]
+    async fn sql_restores_report_a_missing_client() {
+        let f = std::env::temp_dir().join("dockpanel-test-sql.sql.gz");
+        let gz = std::process::Command::new("sh").arg("-c")
+            .arg(format!("head -c 3000000 /dev/zero | gzip -c > {}", f.display()))
+            .status().unwrap();
+        assert!(gz.success());
+        let p = f.to_str().unwrap();
+        let my = restore_mysql("dockpanel-test-mongo", "probe", "u", "p", p).await.unwrap_err();
+        let pg = restore_postgres("dockpanel-test-mongo", "probe", "u", "p", p).await.unwrap_err();
+        std::fs::remove_file(&f).ok();
+        assert!(my.contains("executable file not found"), "{my}");
+        assert!(pg.contains("executable file not found"), "{pg}");
     }
 }

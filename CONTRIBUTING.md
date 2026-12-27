@@ -6,8 +6,8 @@ Thanks for your interest in contributing! This guide covers development setup, c
 
 ### Prerequisites
 
-- **Rust 1.94+**: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-- **Node.js 20+**: For building the frontend
+- **Rust 1.95+** (needed by the agent's `sysinfo` dependency): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- **Node.js 20.19+ (or 22.12+)**: For building the frontend
 - **Docker**: For running PostgreSQL locally
 - **Build tools**: `build-essential cmake pkg-config` (Ubuntu/Debian) or `gcc gcc-c++ cmake make` (RHEL/Fedora)
 
@@ -63,7 +63,7 @@ panel/
 ├── backend/     # Rust — API server, auth, DB, multi-server dispatch
 │   ├── src/routes/     # REST endpoints (62 files)
 │   ├── src/services/   # Background tasks (36 files)
-│   └── migrations/     # SQL migrations (146 files)
+│   └── migrations/     # SQL migrations (150 files)
 ├── cli/         # Rust — CLI tool (clap-based)
 │   └── src/commands/   # Subcommand handlers (11 files)
 └── frontend/    # React 19 + TypeScript + Tailwind 4

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 842 HTTP routes. 147 app templates. 5058 regression assertions. ~57MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 855 HTTP routes. 144 app templates. 5512 regression assertions. ~57MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
@@ -46,13 +46,13 @@ only UFW refuses on any firewalld box by design. See [getting started](docs/gett
 
 ## Why DockPanel?
 
-No other free panel gives you Git push-to-deploy with blue-green zero-downtime updates, 147 one-click Docker app templates, per-image CVE scanning with deploy gating, a WAF, passkey login, GPU passthrough, multi-server management, reseller accounts, a developer CLI, and Infrastructure as Code — all while the panel services themselves idle at about 49MB of RAM. DockPanel does.
+No other free panel gives you Git push-to-deploy with blue-green zero-downtime updates, 144 one-click Docker app templates, per-image CVE scanning with deploy gating, a WAF, passkey login, GPU passthrough, multi-server management, reseller accounts, a developer CLI, and Infrastructure as Code — all while the panel services themselves idle at about 49MB of RAM. DockPanel does.
 
 | | DockPanel | HestiaCP | CloudPanel | RunCloud |
 |---|---|---|---|---|
 | **Price** | **Free** | Free | Free | $9/mo+ |
 | **Stack** | **Rust + React** | PHP | PHP | PHP (SaaS) |
-| **Docker native** | **147 templates** | No | No | No |
+| **Docker native** | **144 templates** | No | No | No |
 | **Git deploy** | **Blue-green, zero-downtime** | No | No | Basic |
 | **Multi-server** | **Unlimited** | No | No | Yes |
 | **Reseller + white-label** | **Yes** | Reseller only | No | No |
@@ -91,7 +91,7 @@ found, including what is still broken.
 </details>
 
 <details>
-<summary><strong>Docker Apps</strong> — 147 one-click templates across 14 categories</summary>
+<summary><strong>Docker Apps</strong> — 144 one-click templates across 14 categories</summary>
 
 ![Docker Apps](.github/screenshots/dp-apps.png)
 </details>
@@ -179,7 +179,7 @@ found, including what is still broken.
 ### Hosting
 - **Sites** — Static, PHP (8.1–8.5), Node.js, Python, reverse proxy. Automatic Nginx config, SSL, PHP-FPM pools.
 - **Databases** — MySQL/PostgreSQL in Docker. Built-in SQL browser, visual schema browser, scheduled dump/restore. Auto-cleanup on site delete.
-- **Docker Apps** — 147 templates across 14 categories (AI, CMS, Database, Media, Monitoring, and more). Compose stacks. Resource limits. GPU passthrough.
+- **Docker Apps** — 144 templates across 14 categories (AI, CMS, Database, Media, Monitoring, and more). Compose stacks. Resource limits. GPU passthrough.
 - **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments.
 - **WordPress Toolkit** — Multi-site dashboard, vulnerability scanning, security hardening, bulk updates.
 - **CMS Install** — WordPress, Laravel, Drupal, Joomla, Symfony, CodeIgniter — one click.
@@ -247,7 +247,7 @@ Browser → React 19 SPA → Nginx
                            └── /*     → Frontend (static files)
 ```
 
-**4 Rust binaries**: Agent (~22MB), API (~25MB), CLI (~3.9MB), MCP server (~6.1MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 18 supervised background services.
+**4 Rust binaries**: Agent (~20MB), API (~26MB), CLI (~3.9MB), MCP server (~6.6MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 18 supervised background services.
 
 | Component | Tech | Role |
 |-----------|------|------|
@@ -319,18 +319,19 @@ yourself or your own company, obliges you nothing. See [LICENSE](LICENSE) for th
 
 Copyright © 2026 DockPanel.
 
-## Supporting DockPanel
+## Why DockPanel exists
 
-DockPanel is built and maintained by one developer. It has no company behind it, no
-investors to answer to, no telemetry, and nothing gated — which is why the roadmap is
-decided by what actually helps people running servers rather than by what converts.
+I wasn't happy with the server panels out there. Some were heavy, some were confusing,
+and most felt built to be sold rather than to be used. So I started building my own, with
+one rule: it has to be practical, simple, and pleasant to look at.
 
-If it saved you the cost of a control-panel licence, you can put some of that back:
+I didn't know how big it would get. I just kept going, one small piece at a time, with a
+lot of enthusiasm and not much of a map. Every feature is there because I wanted a job
+that used to take a page of commands to feel as easy as a click.
 
-- **[GitHub Sponsors](https://github.com/sponsors/ovexro)** — recurring, and it shows up
-  on the repo
-- **[PayPal](https://www.paypal.com/paypalme/ovexro)** — one-off, no account needed
+What I'm trying to make is a panel that gives you a small moment of "oh, that was easy",
+and maybe a smile. That is the whole goal.
 
-What that funds, concretely: a wider fleet of test VPSes so releases are verified on more
-distributions before they ship, faster turnaround on security fixes, and time for the
-bigger features on the roadmap. Every version stays free either way.
+DockPanel is free and will stay free. If it earns a place on your servers and you'd like
+to help it keep growing, support is welcome, and genuinely appreciated:
+[GitHub Sponsors](https://github.com/sponsors/ovexro) · [PayPal](https://www.paypal.com/paypalme/ovexro)

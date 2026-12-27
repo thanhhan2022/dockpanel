@@ -6,6 +6,645 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.3]
+
+### Fixed — a registry that limits the pull rate failed the deploy at once
+
+- When a registry answers with a wait (`retry-after`), the agent now waits and pulls again, up to five times over about half a minute, before it reports the failure. A registry that asks for more than a minute, or names no wait, is reported at once as before.
+
+### Fixed — the Temporal Server template never started
+
+- It asked the image for a database driver it does not know (`postgresql`), left the database port at MySQL's `3306`, and published port `8233`, where nothing listens. It now uses `postgres12` on port `5432` and publishes the gRPC port `7233` that SDK workers connect to. The image has no web UI.
+- The database is now named `temporal_server`. The image does not create a database whose name is the user's name, so with the user `temporal` and its default database `temporal` it restarted forever on a server where nobody had made that database.
+- Temporal needs a PostgreSQL user that may create databases. A database made on the Databases page does not allow that.
+- A Temporal app deployed from the old template cannot be repaired by editing its settings, because its published port is wrong too. Delete it and deploy it again; it never ran, so there is nothing in it to lose.
+
+### Fixed — a failed image pull reported only "Docker stream error"
+
+- When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
+
+## [2.273.2]
+
+### Security — app templates deployed vulnerable or abandoned images
+
+- Many one-click templates pointed at images with published critical vulnerabilities, or at release lines that no longer get updates. They now deploy maintained versions.
+- **Updating DockPanel does not change apps you already run.** On the Apps page, **Update** pulls the same tag again, so it does not move an app off a tag that is no longer built. Use **Version** and set the new tag.
+- **Back up first**, both the app's data (`/var/lib/dockpanel/apps/NAME`) and its database. Most of these apps convert their data when a new major version starts, and the old version cannot read it afterwards. Read the app's own upgrade notes before a major jump.
+
+| Template | Before | Now |
+|---|---|---|
+| Adminer | `4` | `6` |
+| Bazarr | `1.6.0` | `1.6.3` |
+| Directus | `11` | `12` |
+| Element Web | `v1.12.27` | `v1.12.38` |
+| Forgejo | `9` | `15` |
+| FreshRSS | `1.29.1` | `1.31.0` |
+| Gitea | `1` | `28` |
+| Graylog | `6.1` | `7.1` |
+| Jellyfin | `10` | `12` |
+| Langflow | `1.12.0` | `1.14.1` |
+| Mailpit | `v1.30` | `v1` |
+| Nextcloud | `30` | `34` |
+| NocoDB | `2026.08.2` | `2026.12.0` |
+| Outline | `1.9` | `1.14` |
+| pgAdmin | `8` | `9` |
+| Pi-hole | `2024.07.0` | `2026.12.0` |
+| Redash | `8.0.0.b32245` | `26.9.0` |
+| Docker Registry | `2` | `3` |
+| Rocket.Chat | `8.7.0` | `8.7.4` |
+| SeaweedFS | `4.45` | `4.59` |
+| SonarQube | `10-community` | `community` |
+| SurrealDB | `v3.2.4` | `v3.3` |
+| Tautulli | `2.18.1` | `2.19.1` |
+| Trilium | `triliumnext/notes:v0.95.0` | `triliumnext/trilium:v0.108.1` |
+| Typebot | `2` | `3` |
+| Umami | `postgresql-v2.15.1` | `3` |
+| WordPress (Docker) | `6-apache` | `7-apache` |
+
+The Authentik and Wazuh templates moved to newer tags too, but neither is a working one-click deploy.
+
+Steps that are particular to one app:
+
+- **Nextcloud** upgrades one major version at a time: use **Version** with `31`, wait until it answers, then `32`, `33` and `34`.
+- **Pi-hole** 6 reads the web password from `FTLCONF_webserver_api_password`, not `WEBPASSWORD`. Add it in the app's environment settings.
+- **Directus** 12 enforces its license: without a key it runs on the free Core tier.
+- **Trilium** moved to another image, and **Version** only changes the tag. Deploy a new Trilium app, **Stop** both, run `cp -a /var/lib/dockpanel/apps/OLD/home/node/trilium-data/. /var/lib/dockpanel/apps/NEW/home/node/trilium-data/` and **Start** the new one.
+- **Langflow**: do the steps below **before** anything that recreates the app, or its flows are lost.
+
+**Langflow deployed from the app template** (`NAME` is the app's name; run the commands as root on the server). Earlier releases left its database inside the container, so every **Update**, **Version** or environment edit erased it.
+
+1. On the Apps page, press **Stop**.
+2. Copy the database and key into the app's volume:
+
+   ```bash
+   for f in $(docker diff dockpanel-app-NAME | awk '/langflow\.db|\/secret_key$/{print $2}'); do
+     docker cp dockpanel-app-NAME:"$f" /var/lib/dockpanel/apps/NAME/app/langflow/
+   done
+   chown 1000 /var/lib/dockpanel/apps/NAME/app/langflow/*
+   ```
+
+3. In the app's environment settings, add `LANGFLOW_SUPERUSER_PASSWORD` if it is not there. Langflow 1.14 does not start without it.
+4. Press **Version**, set the tag to `1.14.1`, then **Start**.
+
+### Removed — MinIO, KeyDB and Focalboard templates
+
+- MinIO's images were removed from Docker Hub and quay.io; KeyDB and Focalboard have had no image since 2023. Apps already running from these templates keep running and are recreated as before.
+
+### Fixed — app templates that did not start
+
+- **pgAdmin** 9 listened on a port the panel did not publish.
+- **Outline** needs `UTILS_SECRET` and a 64-character hex `SECRET_KEY`. Both are now generated, and new apps use local file storage and a database connection without SSL (`PGSSLMODE`).
+- **Redash** needs `REDASH_COOKIE_SECRET` (now generated), its database tables, a worker and the scheduler. The app now creates or upgrades the tables when it starts and runs all three processes. It uses about 2 GB of memory.
+- **Langflow** needs a superuser password, which the deploy form now asks for, and keeps its database and key in the app's volume.
+- **SurrealDB** had no start command and only printed its help. It now stores its data in the app's volume.
+- **Typebot** answered with an error on every page: it needs a viewer URL, which the deploy form now asks for. Signing in also needs a mail server, so the form has optional SMTP fields. For a Typebot you already run, add `NEXT_PUBLIC_VIEWER_URL` and the SMTP settings in its environment settings. The template runs the builder only; published bots need Typebot's separate viewer.
+
+### Fixed — Mailpit lost its messages on every Update
+
+- Mailpit kept its database inside the container, so **Update**, **Version** and environment edits emptied the inbox. It now keeps it in the app's volume. An app you already run moves to the volume at its next such change; the messages it holds at that moment are still discarded.
+
+### Fixed — Update, Version and environment edits no longer pin the old image's settings on the new one
+
+- A recreated app kept every environment variable of the old container, including the ones the old image had set itself. After **Version** or **Update**, a new image therefore ran with the old image's `PATH` and version variables: `postgres:17` started that way from a `postgres:16` app stops with `initdb: command not found`. Only the variables you or the template set are carried over now; the rest come from the new image. **Update** also no longer carries over the old image's command, entrypoint and working directory.
+- **Version** on a container deployed from a compose file keeps the service's `command:`.
+- An app already recreated by an earlier release still holds the old values. In its environment settings, remove the variables you did not set yourself (such as `PATH`) and save.
+
+## [2.273.1]
+
+### Security — the Ghost app template deployed a version with a known SQL injection
+
+- New Ghost apps are deployed from `ghost:6`. The template used `ghost:5`, a line that is no longer updated and whose last image, 5.130.6, has a critical SQL injection that needs no sign-in ([CVE-2026-26980](https://github.com/advisories/GHSA-w52v-v783-gw97), fixed only in 6.19.1). Thanks to the reporter who wrote to security@.
+- **Updating DockPanel does not change a Ghost you already run.** Do the steps below yourself. Ghost converts its database when it first starts on 6, and 5 cannot read it afterwards, so take the backup first. Scheduled backups do not include template app data.
+
+**Ghost deployed from the app template** (`NAME` is the app's name; run the commands as root on the server):
+
+1. On the Apps page, press **Stop**.
+2. `tar -C /var/lib/dockpanel/apps -czf /root/NAME-before-ghost6.tar.gz NAME`
+3. Press **Start**, then **Version**, and set the tag to `6`. **Update** is not enough: it pulls the same `ghost:5` again.
+4. In the app's environment settings, add `security__staffDeviceVerification` = `false` (see Fixed below).
+
+To go back (this also goes back to the vulnerable version, and loses what was written on 6): **Stop**, `mv /var/lib/dockpanel/apps/NAME /root/NAME-ghost6`, `tar -C /var/lib/dockpanel/apps -xzf /root/NAME-before-ghost6.tar.gz`, **Version** `5`, then **Start** (a stopped app stays stopped).
+
+**Ghost deployed from the "Ghost + MySQL" stack template.** That template used `ghost:latest` and gave the `ghost` service no volume, so **editing the stack deletes uploaded images and themes** unless you copy them out first. `GHOST` and `DB` are the two container names (`docker ps`):
+
+1. `docker exec DB sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --no-tablespaces ghost' > /root/ghost-before-6.sql`
+2. `docker cp GHOST:/var/lib/ghost/content /root/ghost-content`
+3. On the Stacks page, edit the stack: set `image: ghost:6`, add `security__staffDeviceVerification: "false"` under the `ghost` service's `environment`, add `volumes: [ghost_content:/var/lib/ghost/content]` to that service, and add `ghost_content:` under the top-level `volumes`. Save.
+4. Copy the files back: `for d in images media files; do docker cp /root/ghost-content/$d/. GHOST:/var/lib/ghost/content/$d/; done`
+5. `docker exec GHOST chown -R node:node /var/lib/ghost/content`
+6. A custom theme is not copied back: upload it again in Ghost's admin.
+
+### Fixed
+
+- Ghost deployed from the template locked its owner out. After the first sign-in, signing in from any other browser made Ghost email a code; no mail is configured, so the sign-in hung or failed with "Failed to send email". New deploys set `security__staffDeviceVerification=false`. On an existing app, add that variable in the app's environment settings.
+- The "Ghost + MySQL" stack template now pins `ghost:6`, sets the same variable, and keeps Ghost's uploaded images and themes in a volume. Without it they were deleted whenever the stack was edited.
+
+## [2.273.0]
+
+### Fixed — a link in one site could serve another site's file (#246)
+
+nginx follows symbolic links, and it can read every site. A site's own user could point a link in its `public/` folder at a file of another site and download it through the web server, even a file that user could not read itself (measured on a Debian 13 VPS: 200 with the other site's content). Every site vhost now carries `disable_symlinks if_not_owner`, so a link is served only when the link and what it points to have the same owner. Vhosts already on disk get the line when the agent starts.
+
+A link you made yourself inside a site, owned by a different user than its target (for example one created as `root` that points at a file of the site's user), now answers 404. Give the link the target's owner (`chown -h user:group link`) to serve it again.
+
+Git Deploy with zero-downtime releases makes such links itself, so it now gives the `public` link and everything under `shared/` to the site's user, before the new release goes live. Deploys made by earlier versions are corrected when the agent starts. Before this, `shared/` stayed owned by `root`, so the application could not write into a shared folder that the deploy had just created.
+
+### Changed — every new PHP site runs as its own system account (#246)
+
+A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, a clone, a staging site, a PHP site brought in by a migration import, and a site switched from static to PHP now get their own system account: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.
+
+Sites that already exist are not touched by this release: they keep running as the shared web user until they are isolated, with **Isolate site** on the site's page (owner or administrator) or **Isolate all** on the Sites page (administrator, one server at a time), and a site that already has SFTP keeps the folder mode it has. See the Site Isolation guide. Proven on a Debian 13 VPS: a neighbour's PHP could read and list the folder with only the uid change, and was denied once the folder was closed; WordPress installed and served, cron ran as the account, rename and clone followed the account, a chrooted SFTP login read and wrote the site, and a delete left no account, group, marker, jail or pool. Run again on AlmaLinux 9 with SELinux enforcing, upgrading from 2.272.0: the same held, plus sessions, a WordPress upload, and an SFTP account made by 2.272.0.
+
+On Debian and Ubuntu the web server runs as the same user as every site not yet isolated (`www-data`), and that user can read an isolated site's folder and reach its PHP-FPM socket. So the PHP, the Node or Python app and the cron jobs of a site that is still shared can still read the files of an isolated one. Sites are fully separated from each other only once none of them is left on the shared user.
+
+### Changed — a Git Deploy site keeps its repository outside the site folder (#246)
+
+The plain (not zero-downtime) deploy kept `.git` inside the site folder, so the folder had to belong to `root` and stayed open to every other account: such a site could not be isolated. The repository is now kept in `/var/lib/dockpanel/site-repos/<domain>`, readable by `root` only, and the site folder belongs to the site like any other. An existing repository moves there at the site's next deploy, or when the site is isolated. Renaming the site moves it and deleting the site removes it.
+
+- A deploy script that runs as `root` and calls git must now name the repository: `git --git-dir="$DOCKPANEL_GIT_DIR" --work-tree=. rev-parse HEAD`.
+- A deploy script that runs as the site's user can no longer use `git` in such a site: only `root` can read the repository, and `git` answers `not a git repository`. Plain `git` already failed there before (`detected dubious ownership`), but `git --git-dir=.git` worked; a script that relied on it has to run as `root` and name the repository as above.
+- Backups no longer contain the repository. After restoring on another server, the next deploy clones it again and keeps the files git does not track; this happens only for a site the panel has deployed successfully before.
+- Changing the repository URL or the branch in the deploy settings now takes effect. Before, a deployed site kept fetching from the address it was first cloned from, and a branch change failed the deploy.
+
+### Fixed — staging sync and push, migration import and restore rewrote the site folder's owner and mode
+
+- Staging **Sync** and **Push to Prod** copied the source folder's own owner and mode onto the target folder, not only its contents. With per-site accounts that reopened the live site to other accounts, or shut a site's own PHP out of its folder. Only the contents are copied now.
+- A migration import did the same to the site's `public/` folder, which then had the owner and mode found in the archive.
+- Restoring a backup made before a site had its own account put the folder back to its old, open mode. The folder is closed again after a restore.
+- An imported PHP site did not record its PHP version; it does now.
+- On Debian and Ubuntu, a PHP site with no recorded version (imported by an earlier release, or created through the API without one) stayed on the shared PHP socket, so it ran as the web user even when it had an account of its own, and could not write its own files. It gets its own pool at the next rebuild of its web server configuration.
+- Deleting a staging site now removes its system account and SFTP login, as deleting any other site does.
+
+### Fixed — on the RHEL family, shared-pool PHP could run code as a site with its own account
+
+The socket of a site's own PHP-FPM pool belonged to `apache`, which is also the user of the shared pool, so PHP from any shared-pool site could send it a request and run a script of its own as that site, reading its files. The socket now belongs to `nginx`, and pools written by earlier versions (sites with SFTP) are rewritten when the agent starts. Debian and Ubuntu are not changed by this.
+
+### Fixed — the shared SFTP group could take the number of the next site's own group
+
+`sftp_sites` was created without a number, so once sites had accounts it took the next free one, which was the next number the panel hands out, and that site's own group then failed with "GID already exists". It is now a system group.
+
+## [2.272.0]
+
+### Fixed — the installer says why it stopped when GitHub's API quota is spent
+
+- On a server whose IP had used up GitHub's 60 anonymous API requests an hour (a shared or NATed address does this easily), `install.sh` stopped at "Step 9/15: Downloading Pre-built Binaries" with exit code 1 and no message, and the same lookup in `update.sh` ended the same way. The installer and the updater now fall back to the github.com release redirect, which that quota does not count, and when both routes fail they print the "Could not determine latest release" message with a hint to pin a version (`DOCKPANEL_VERSION=vX.Y.Z`). (#232)
+
+## [2.271.0]
+
+### Fixed — a service install's log no longer shows up half a minute late
+
+- Settings → Services showed "Provisioning..." for about 31 seconds after an install, update or uninstall had finished: nginx held the event stream back until it closed. Every event stream the panel sends (install logs, site provisioning, deploy logs, the notification stream) now carries `X-Accel-Buffering: no`, so nginx passes each event on as it is sent.
+
+### Added — update the WAF's OWASP rules from the panel
+
+- Settings → Services → WAF now shows which OWASP Core Rule Set version is installed. A box that turned the WAF on with an older release kept its old rules for good (CRS 4.25.0 while new installs get 4.25.2), because the installer used whatever rule set it found. When the installed rules are older than the ones this release carries, the card says so and offers **Update rules**.
+- Update rules downloads the new set, checks its SHA-256, swaps it in, and has nginx parse and reload it. If nginx refuses, the old rules and the old site configs are put back and the error is shown. Rules found in the old download location (`/etc/modsecurity/crs`) are left untouched and the site configs are pointed at `/etc/modsecurity/dockpanel-crs`.
+- Nothing updates by itself: new rules can start blocking requests a site in prevention mode let through, so the admin presses the button.
+- A weekly check (`scripts/check-crs-pin.sh`) fails when upstream publishes a newer patch release of the pinned CRS line.
+
+## [2.270.0]
+
+### Fixed — one site down no longer stops every deploy
+
+- A deploy (manual, webhook or scheduled, for a site or a Git deploy) was refused while ANY major or critical incident was open anywhere on the panel, and a monitor that goes down opens one by itself. So one site down, or another account's site down, stopped everyone's deploys. The block now applies only to the site whose own monitor has the open incident, or, for a Git deploy, to a monitor of the same account on the same domain. A manually created incident no longer blocks deploys. The behaviour is now written down in the Incidents guide.
+
+### Fixed — source build on a low-memory box
+
+- `BUILD_FROM_SOURCE` installs now make sure RAM plus swap reaches 4 GB before compiling, by adding a temporary swap file for the gap. Before, a swap file was added only under 1.5 GB of RAM, and a 4 GB box without swap ran out of memory while building the API and froze.
+
+## [2.269.0]
+
+### Added — a `data/` folder for a Node.js or Python site
+
+- The panel makes `data/` in a node or python site folder for the site's user, next to `node_modules`, `.npm` or `venv`. The site folder itself stays root's, so an app that wrote a sqlite file or uploads next to its code got "permission denied"; it can now keep them in `data/`. An existing site gets the folder the next time its app is saved.
+
+### Fixed — automatic updates on AlmaLinux, Rocky and other RPM hosts
+
+- Settings → Services → Automatic updates did nothing on an RPM host: Enable ran `apt-get` and tried to write an APT file, which AlmaLinux has no folder for, so it failed with "No such file or directory" and installed nothing. It now installs `dnf-automatic`, makes it apply what it downloads (`apply_updates = yes`), starts the timer, and says "enabled" only when the host reports the updates as on. Disable stops every update timer and checks the same way. A step that fails returns its own error.
+
+### Fixed — a slow DNS answer landed in the zone you had moved to
+
+- On the DNS page, opening a zone's Transfers (or its records, or its DNSSEC status) and switching to another zone before the answer came back put the first zone's data on the zone now shown. The Transfers form then held the first zone's `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` addresses, and Save wrote them to the second zone. An answer for a zone you have left is now dropped.
+
+### Fixed — the Mail page's Logs tab shows a short time
+
+- Where the host logs through the journal and no syslog daemon writes `mail.log`, each line on the Logs tab began with the journal's full ISO stamp (`2026-12-16T10:11:12.123456+02:00`). It now shows the time in your own time zone, such as `Dec 16, 10:11:12`. Hosts with a mail log file already showed a short stamp and are unchanged.
+
+## [2.268.0]
+
+### Added — the start command and port of a Node.js or Python site can be changed
+
+- The site's page has an **Application** card: start command, port, **Save and restart**, whether the app is running, and what it printed when it is not. It is also how a node or python site brought in by the control-panel import gets served: a backup records neither setting, and until now there was no way to add them.
+- A Python site looks in `venv/bin` of the site folder first, so `gunicorn app:app` runs from the site's own virtual environment.
+- The panel makes `node_modules`, `.npm` or `venv` for the site's user, so packages can be installed from the site terminal. Before, the terminal could create nothing in the site folder: `npm install` and `python3 -m venv venv` failed with "permission denied" on every node or python site. Use `npm install --no-save`: the folder itself stays root's, so npm cannot add a lockfile to it.
+
+### Fixed
+
+- The control-panel import copied no files, and staging could not copy a site, on a server without `rsync`, which a Debian 13 cloud image does not have. The installer now installs it, and `update.sh` adds it to existing installs.
+- Deleting a site with an app or proxy port left the firewall rule that blocked the port behind: the panel looked for the wrong field in the firewall's answer. The rule is now removed.
+- **UFW:** deleting a rule with an IPv6 source address could remove a different rule, including the IPv6 rule that lets SSH in. The firewall list left the `(v6)` rows out and numbered the rest without them. It now shows every rule under the number `ufw` uses, so the IPv6 half of a rule appears as its own row, and deleting a site or changing its port removes both halves.
+- A Python site could not make a virtual environment on Debian or Ubuntu: `python3-venv` was not installed. The installer and `update.sh` now install it.
+
+## [2.267.1]
+
+### Changed
+
+- New n8n apps are deployed from `n8nio/n8n:2` instead of `:1`, a tag that had stopped receiving new images. Apps already deployed keep their tag; to move one, back up its data and use **Version** on the app.
+
+### Fixed
+
+- A node or python site brought in by the control-panel import could not be deleted: it has no web server config, so the agent answered `No config found` and the site stayed listed with its files. Deleting it now removes it. Sites already stuck this way can be deleted after the update.
+- A site deletion that failed had already destroyed the site's database containers and its firewall rule. They are now removed only after the site itself is.
+- The tag chosen for an app on the Apps page (production, staging, …) was lost when the app was recreated, for example by **Version**, **Update** or an env change. It now stays with the app's name, and tags already saved are kept.
+- The import no longer says to set an app's port and start command in the site's settings. There is no such control for an imported site.
+
+## [2.267.0]
+
+### Added — change the version of a deployed app from the Apps page
+
+- **Version** on a deployed app changes the tag of its image (for example `n8nio/n8n:1` to `n8nio/n8n:2`) and recreates the container with the same settings and data. Until now this was reachable only through the API, and **Update** only pulls the same tag again. Only the tag is editable. Back up the app's data first: a new major version may convert it so the old one cannot read it (#229).
+
+### Fixed
+
+- The release SBOMs described each lockfile for every platform, so they listed crates the Linux binaries never compile (Windows ones among them) and carried no hashes. They now list what the two static musl targets are built from, with a SHA-256 per crate and AWS-LC and jemalloc as packages of their own.
+- Creating a database on an external MySQL server that enforces a password policy (`validate_password`, on by default in Oracle's MySQL packages) failed with `ERROR 1819: Your password does not satisfy the current policy requirements`. Logins DockPanel creates or resets on an external server now get a password with upper- and lower-case letters, digits and special characters (#225).
+- The SonarQube template never started: its default JDBC URL pointed at a database that does not exist, so it restarted for ever. New deployments use the built-in database. On an existing one, open **Env**, remove `SONAR_JDBC_URL` and save.
+- An app whose local tag had moved to a newer image was listed with a bare `sha256:…` ID instead of its image name, so the update check failed for it.
+- Changing an app's image to a tag that does not exist answered "Operation failed" with a reference number; it now says why the pull failed. The running container is left as it was.
+- When an image could not be pulled, deploying a template, a Compose service or a database reported only `No such image` (or a reference number for a database). The message now gives the reason Docker returned, such as a rate limit or a missing tag.
+
+## [2.266.1]
+
+### Fixed — SSH logins and system logs on Debian and the RHEL family
+
+- Debian 13 installs no syslog daemon, and some Debian 12 cloud images ship without one, so `/var/log/auth.log`, `syslog` and `mail.log` do not exist there: the Auth and Syslog views and the SSH login audit failed, the mail log showed zero activity, and neither SSH brute-force attempts nor out-of-memory kills were reported. These now read the system journal whenever no syslog daemon is writing the files. A box that runs rsyslog or syslog-ng keeps reading the files.
+- The SSH login audit listed nothing on OpenSSH 9.8 and later (Debian 13 and AlmaLinux 9.8 among others), where logins are logged as `sshd-session`, with or without a log file.
+- On the RHEL family the Syslog view failed with "Log file not found" and out-of-memory kills were never reported. Both now read `/var/log/messages`, or the journal.
+- The SSH brute-force finding counted a wrong password for a non-existent user twice.
+- A login attempt for a user named `Accepted` was listed as a successful login, and a user name containing ` from <address>` replaced the recorded address. Both are fixed; from the journal, only lines written by root count as sshd's.
+
+### Fixed — switching sites in the web terminal reconnected to the previous shell
+
+- Choosing another entry in the terminal's site selector showed "Connection lost. Reconnecting…", then reopened the **previous** shell two seconds later (for an administrator, possibly the server root shell) under the newly selected site's name, and kept alternating between the two. The old connection's close is now ignored (#224).
+- The live log stream could start for the previously selected site, or stay open after leaving the Logs page, when the selection changed while the stream was still being opened.
+
+## [2.266.0]
+
+### Added — PowerDNS DNSSEC management and registrar DS / DNSKEY export
+
+- PowerDNS zones now support DNSSEC in the DNS page and API (`GET` and `PUT /api/dns/zones/{id}/dnssec`): administrators can view DNSSEC status, enable DNSSEC (ECDSA P-256 CSK with RFC 9276 NSEC3 `1 0 0 -` and `api_rectify` enabled so subsequent record edits stay signed), or disable it behind a confirmation prompt warning to remove registrar DS records first.
+- Active PowerDNS zones display copy-ready **DS records** (SHA-256 / SHA-384) and parsed **DNSKEY fields** (Flags, Algorithm, Key Tag, Public Key) for registrars such as DENIC/Netcup, without ever exposing private key material. Cloudflare zones also display their existing DS record in the same panel when active.
+
+### Added — PowerDNS per-zone AXFR and Secondary NS transfer management
+
+- Added `GET`/`PUT /api/dns/zones/{id}/pdns/transfers` to view and configure PowerDNS `ALLOW-AXFR-FROM` (IPv4/IPv6, CIDR, or `AUTO-NS`) and `ALSO-NOTIFY` (IPv4/IPv6 with optional port) zone metadata, plus `POST /api/dns/zones/{id}/pdns/notify` to queue an immediate DNS `NOTIFY` to secondary nameservers.
+- Added a collapsible **Zone Transfers (AXFR / Secondary NS)** panel to the DNS Management page for PowerDNS zones, with all updates and notifications recorded in the DNS Changelog.
+
+### Fixed — automatic security updates were reported as unconfigured on RPM hosts and stayed green after being disabled on Debian/Ubuntu
+
+- Diagnostics and `GET /api/auto-updates/status` only checked `/etc/apt/apt.conf.d/20auto-upgrades`, so AlmaLinux, Rocky, CentOS Stream, and Fedora servers running `dnf-automatic` always showed *"Automatic security updates not configured"* and `enabled: false`, and suggested installing Debian's `unattended-upgrades`. Both paths now share one check that recognizes `dnf-automatic-install.timer` as well as `dnf-automatic.timer` / `dnf5-automatic.timer` when `/etc/dnf/automatic.conf` sets `apply_updates = yes` under `[commands]`, and recommends `dnf-automatic` on RPM hosts.
+- On Debian and Ubuntu, the same check now reads `APT::Periodic::Unattended-Upgrade` instead of only testing file existence or any `"1"` substring, so disabling auto-updates (`"0"`) is reported honestly. Enabling or toggling `dnf-automatic` from Settings on RPM hosts remains out of scope.
+
+### Fixed — SSH brute-force diagnostics ignored log timestamps and active fail2ban protection
+
+- Diagnostics previously counted every `Failed password` / `Invalid user` line in the last 500 lines of the auth log regardless of age and without checking whether `fail2ban` was protecting SSH, causing public servers on port 22 with an active `sshd` jail to stay in `critical` (`-20` health points / "Degraded Performance") and offer a no-op "Restart fail2ban" button.
+- Failed SSH attempts are now bucketed into 15-minute and 1-hour windows (supporting both RFC 3339 and BSD syslog timestamps, with unrecognized timestamp formats counted conservatively in the 1-hour window) so resolved spikes clear automatically after an hour.
+- When `fail2ban-client status sshd` confirms the `sshd` jail is active, background noise (`≥ 10` in 1 hour) is reported as `info` with the currently banned count and no restart button, while an acute burst (`≥ 50` in 15 minutes) still surfaces as `warning`. If `fail2ban` or its `sshd` jail is inactive or unreachable, diagnostics fails safe to the existing `critical` (`≥ 25` in 15 minutes or `≥ 50` in 1 hour, with `restart-service:fail2ban`) and `warning` (`≥ 10` in 1 hour) findings.
+
+### Added — external database servers as database sources (#225)
+
+An admin can register a PostgreSQL, MySQL or MariaDB server that DockPanel did not create, such as a separate database host or a managed service, under **Databases → External servers**. Registration stores the host, port, TLS mode and an optional admin login (encrypted, never shown again, and covered by the credential re-key sweep). **Test** checks the server from the DockPanel server that will use it, or from every online server when it is shared. It reports whether that server can reach it, sign in, and create databases.
+
+When creating a database for a site or a stack, an admin can now choose a registered server instead of a new container:
+
+- **Create a new database** signs in with the admin login and creates the database and a login that can only reach it. A name that already exists on the server is refused, never taken over, and a failed create removes only what it made.
+- **Link an existing database** stores that database's own login after checking it works, for managed services where no admin login is available.
+
+The SQL browser, schema viewer, password reset, dump import, manual and scheduled database backups, site backups, restore, verification and restore drills all work on external databases. They run the engine's own client in a short-lived container on the owner's server, with credentials passed in an env-file and never on the command line. Verification and drills now restore a PostgreSQL dump into a scratch server at least as new as the `pg_dump` that wrote it, and a `mysqldump` file into MySQL 8.4 instead of MariaDB.
+
+The client container runs on the host's network, so it is locked down: it has no Linux capabilities, the MySQL and MariaDB clients run with their shell commands off, the SQL browser refuses psql backslash commands, and a PostgreSQL restore runs psql in restricted mode so an uploaded dump cannot run a shell. PostgreSQL servers are reached with the newest client (PostgreSQL 19), which reads every older server, so a server added without an admin login or upgraded in place still backs up. A server newer than that is refused in plain words. TLS mode **verify-full** on MySQL checks the server's certificate against the public CA bundle. A client container whose call times out or is cancelled is removed, so a query does not keep running on the server. A PostgreSQL restore commits only after the whole dump has been read, so a cut-off or corrupt archive leaves the database as it was. The restore needs the database's login to own what the dump replaces: an extension installed by the server's administrator stops it, and nothing changes.
+
+Creating, dropping or resetting the password of an external database finishes recording the result even when the request takes longer than the panel's 5-minute limit, so the panel and the server stay in step. Scheduled backups of external databases wait long enough for the client image pull plus the dump, so a slow dump is not taken twice.
+
+A database name is now unique per DockPanel server, because backups are kept in one folder per name on that server. Deleting the admin who registered an external server keeps the server.
+
+Changing the host or port of a registered server asks for the admin password again. Unlinking deletes the database's local backups; the data on the server stays.
+
+Deleting an external database only unlinks it unless an admin ticks **Also drop it on the server**, which is offered only for databases DockPanel created. Deleting a site or stack never drops a remote database. **Also drop it on the server** is refused while another site or stack still links the same database. A server's host, port and login host cannot change while databases use it, and it cannot be removed until they are gone.
+
+New routes: `GET/POST /api/external-db-servers`, `PUT/DELETE /api/external-db-servers/{id}`, `POST /api/external-db-servers/{id}/test`, and new agent routes under `/external-db/`. `POST /api/databases` accepts `external_server_id`, `external_mode` (`provisioned` or `linked`), `db_user` and `password`, and `DELETE /api/databases/{id}` accepts `?drop_remote=true`. Migration `20261216000000_external_database_servers.sql` adds the `external_db_servers` table and two columns on `databases`. An agent from before this release answers 404 for external operations, and a site backup reports an external database as missing rather than dumping a local container with the same name, so the panel and agents should be upgraded together.
+
+## [2.265.4]
+
+### Fixed — webmail from the Mail page could not log in when the mail domain was not the mail server's name (#226)
+
+The Mail page installed Roundcube with the selected mail domain as its IMAP and SMTP server. Behind a web proxy that name does not carry mail ports, so login timed out, and the certificate Dovecot and Postfix serve is the panel's, so it did not match either. The webmail now uses the panel's domain when the panel has a certificate, reaches it on the same machine without going through public DNS, and the Mail page has a field to set another name. An existing webmail keeps its old settings: remove it and install it again.
+
+### Fixed — a site recreated after deleting a disabled one was not served (#227)
+
+Disabling a site parks its nginx configuration next to the maintenance page, and deleting the site removed only the maintenance page. A new site on the same domain found the parked file, saved its own configuration into it and left nginx without any: the panel showed the site as active and nothing answered for it. Deleting a site also left its redirect rules and its password file behind, so a later site of that name got the earlier rules back when a redirect was added, and the earlier users could sign in again when password protection was switched on. Deleting now removes all four files, and creating a site (new, clone, staging or import) first clears any that an older version left. A site left broken this way could not be deleted either ("No config found"); it can now, and creating it again repairs it. An imported site that gets no web configuration (Node.js or Python) is not cleared at import.
+
+### Fixed — a password-protected site lost its protection when it was renamed
+
+The rename moved the site's nginx auth include to the new name but left its body alone, and that body names the site's htpasswd file by path. After the rename the include pointed at a file that no longer existed, so nginx could not open it and the site answered 403 to the correct password (found on a test server by renaming a site that had password protection and a certificate). The auth include is now rewritten as it moves, through the same journal as the rest of the rename, so a failed rename also puts its original body back.
+
+## [2.265.3]
+
+### Fixed — a rename that nginx rejected left the site half under its new name
+
+Renaming a site moves the webroot, the certificate directory, the nginx logs, the PHP-FPM pools, the fail2ban jail, the redirect and password files, the parked vhost of a disabled site and the backup trees. When the final nginx test failed, the rollback put back the vhost, the pools, the webroot and the backup trees and nothing else: the certificate, the logs, the jail, the redirect and password files and the parked vhost stayed under the new name, and the archives renamed inside a backup tree kept their new prefix. The site then lost its password protection and its HTTPS certificate under the old name, with the rename reported as failed. A reload that failed after a valid test was worse, because the files stayed under the new name while the panel kept the old one. The rename now records every step in one journal and every failure walks it back in reverse; a step that cannot be put back is named in the error. The webroot is also put back only if this rename moved it.
+
+### Fixed — renaming a site with SSL said "ok" while its certificate still named the old domain
+
+A rename moves the certificate directory to the new name but cannot re-issue it, so browsers and the site's monitor rejected the site until a new certificate was issued, and nothing said so. The rename response now carries `ssl_reissue_needed`, the site page keeps a notice after the rename (the success line used to vanish with the closing form) and the rename form warns beforehand, and the panel notification is a warning that names the missing step. A site on a DNS-01 wildcard certificate is not flagged, since that certificate still covers a name inside its zone.
+
+### Removed — the Traefik reverse-proxy mode, which never routed a domain end to end
+
+Switching Docker app routing to Traefik wrote a route file and no nginx vhost, while the managed Traefik container published only `127.0.0.1:8880`, `8443` and `8080`, so nothing on the public ports 80 or 443 answered for the domain. The route file also pointed Traefik at `http://127.0.0.1:<port>`, which inside its own container is itself, so even a request sent to it directly got a 502, and Traefik v3.3's Docker provider is refused by current Docker (API 1.24 too old). On a panel installed without a domain it could not even start, because 8443 is the panel's own port. Checked on a fresh Debian 13 server running v2.265.2.
+
+The Reverse Proxy control in Settings, `/api/traefik/install`, `/api/traefik/uninstall`, `/api/traefik/status`, the agent's Traefik routes and the stored `reverse_proxy` setting are gone; Docker apps with a domain always get an nginx vhost. The Traefik entry in the app catalogue is unaffected. A server where Traefik was installed from the panel keeps its `dockpanel-traefik` container running on loopback until you remove it with `docker rm -f dockpanel-traefik`; its leftover route files in `/etc/dockpanel/traefik` can be deleted too.
+
+## [2.265.2]
+
+### Fixed — installing Traefik on a panel without a domain failed with a reference id and left a container that never ran
+
+Traefik publishes `127.0.0.1:8443`, and a panel installed without a domain listens on 8443 itself. Docker refused the bind, the operator got "Operation failed. Reference: …", and the status read "installed" for a container that had never started. The install now checks its host ports before it creates anything and answers with a 409 that names the port, and a container created for an install that cannot start is removed.
+
+### Fixed — an atomic git deploy of a repository without `public/` reported a clean deploy over the placeholder page
+
+Static and PHP sites are served from `public/`. The non-atomic deploy already said so when the repository had none; the atomic one said nothing, finished with "Zero-downtime deploy complete", and the site kept showing the placeholder (first deploy) or a link to nothing (a later release that dropped `public/`). The deploy output now carries the same note in both cases.
+
+### Fixed — removing a redirect that nginx rejected answered ok
+
+Removing a redirect rewrote its rule file, ran `nginx -t` and, when the test failed, said nothing: the panel showed the redirect as gone while nginx kept serving it (it never reloaded), and the rejected file stayed on disk for every later test. The rule file is now put back and the removal is an error that says the redirect was kept, as removing a password protection already does.
+
+### Fixed — the WebP and AVIF buttons could never install a missing encoder
+
+On a server without `cwebp` or `avifenc` the Site page's image optimisation tried `apt-get install` from inside the agent's sandbox (read-only system directories), which failed every time with "Read-only file system" and answered "not available. Install 'webp' package". It now installs through the same package helper every other installer uses (outside the sandbox, under the package lock, with the RHEL names `libwebp-tools` and `libavif-tools`), and a failed install says why. The RHEL package names are not checked on a real RHEL box yet.
+
+### Fixed — the sign-in geo lookup sent private IPv6 addresses and skipped public 172.x ones, and could not be switched off
+
+To name the country and provider in a sign-in alert, the panel sends the address to ip-api.com (free tier: plain HTTP). It decided what was "private" by string prefix: every public 172.x address (Google, Cloudflare) was treated as local and never looked up, and IPv6 was not recognised at all, so a private IPv6 client was sent out. It now uses the same range test as the other address guards (loopback, private, link-local, CGNAT, ULA; IPv4 and IPv6) and sends nothing that is not an address. **Settings > Account > Security Hardening** has a new **Geo-IP Lookup** switch (on by default) and the security guide now says what is sent and to whom. A new address now raises its alert even when the lookup is off or ip-api does not answer (the location reads "unknown"); before, no answer meant no alert.
+
+### Security — updated the ECDSA library (ecdsa 0.17.1)
+
+- RUSTSEC-2026-0675: nonce reuse in P-521 signatures. The panel only verifies P-256 signatures (through `p256`), so it was not reachable; the update clears the advisory.
+
+## [2.265.1]
+
+### Fixed — password protection of the whole site (path `/`) broke the nginx configuration
+
+Protecting `/`, which is what the Site page does by default, wrote a second `location /` next to the one the site already has. nginx rejected it ("duplicate location"), the request failed with "Nginx config test failed", and the rejected rule stayed on disk, so every later nginx test and reload on the server failed with it. The whole-site rule is now written at server level, leaves the Let's Encrypt challenge path open so certificate issuance and renewal keep working, and keeps the site's own denies for `.env` and `.php` in force. A rule nginx rejects is now reverted, and removing a protection answers with an error, and keeps the rule, when nginx rejects the result instead of answering ok. Found by running the release on a real server.
+
+## [2.265.0]
+
+### Fixed — the agent token could be readable at first start, and a failed permission change went unreported
+
+The agent token file was written with the process's default permissions and only then restricted, so it was briefly readable by other users, and the result of the restriction was discarded. It is now created owner-only, and a restriction that fails is logged as an error. A Traefik install now fails when its config directory cannot be created or made root-only, and a TLS key file that already existed with looser permissions is reported as failed when it cannot be restricted.
+
+### Fixed — a failed nginx SSL rollback was reported as only "config invalid"
+
+When a new SSL configuration failed `nginx -t`, the agent restored the non-SSL configuration and reloaded nginx, discarding both results. If the restore could not be written or nginx did not reload, the error now says so, including that the invalid configuration is still on disk.
+
+### Fixed — database dumps were created readable by other users
+
+A dump directory was created without restricting it, and the dump files were created with the default permissions, so their protection rested on a parent directory that only the installer locks down. Dump directories are now root-only and dump files are created owner-only. A directory that cannot be restricted fails the dump.
+
+## [2.264.0]
+
+### Fixed — an app or Git deploy could finish green with a data directory the app cannot write
+
+A volume directory is handed to the image's own user before the container starts. A failed `chown` was only logged, so the deploy succeeded and the app then crash-looped on a directory it could not write. Both the one-click app deploy and the Git deploy now fail with the reason.
+
+### Fixed — a backup could keep plaintext dumps or archives readable by others
+
+The staging directory (and its shared parent), the finished archive and the SQLite snapshot copy each had a failed `chmod` discarded. A staging directory or archive that cannot be restricted to root now fails the backup, and the archive is deleted.
+
+### Fixed — password protection or a redirect could be reported as saved without being written
+
+Adding or removing a redirect and enabling or removing password protection discarded a failed write to the site's nginx config or the rule file, so the panel answered "ok" over a site that was still open or still redirecting. A failed write is now an error. A domain rename also no longer deletes the old fail2ban jail when the new one could not be written, and logs a file (certificate, password file, redirect) that did not move.
+
+### Fixed — an atomic Git deploy could activate a release with empty shared data or a broken document root
+
+Copying the previous release's shared content into the shared directory, moving the old `public/` aside, pointing `public` at the new release and restricting the deploy key to its owner each discarded their failure. Any of them now fails the deploy before it reports success.
+
+### Fixed — installers and security tools could report success over nothing
+
+A tunnel token file whose `chmod` to 0600 failed, a Fail2Ban install whose jail config was never written, a certbot install whose renewal timer was never written, and a database dump taken into a directory that could not be restricted to root now fail with the reason. The forensic snapshot lists only the files it actually wrote.
+
+## [2.263.0]
+
+### Fixed — enabling SFTP could report success over an account that cannot log in
+
+The SFTP jail root must be owned by root and mode 0755 or sshd refuses the login. The agent ignored a failed `chown` or `chmod` on it, in the provisioning step and in a domain rename, so the panel showed SFTP as on while every login was refused. Either failure is now an error and the flag stays off.
+
+### Fixed — the mail relay could report "configured" with a world-readable password file or a map Postfix could not read
+
+The relay's SMTP password file is now created 0600 from the start instead of being written and tightened afterwards, and a failed `postmap` or Postfix reload is reported instead of discarded.
+
+### Fixed — mail changes could report success when the mail system could not use them
+
+A failed `postmap` on the virtual mailbox or alias map, a DKIM key or mailbox directory that could not be handed to its service account (also on restore), a Dovecot users file that could not be handed to the `dovecot` group, and a mailbox backup archive that could not be restricted to 0600 were all discarded. Each now fails the request with the command's own message; a half-written users file or archive is removed.
+
+### Fixed — a FastCGI cache directory nginx cannot write was reported as a working or purged cache
+
+Applying a site's nginx config and purging its cache both recreate the cache directory and hand it to the nginx account. If that failed, the cache silently stopped working while the panel said it was on. It is now an error.
+
+### Fixed — a deploy could succeed with a tree the site cannot write, or a `.git` the application still owns
+
+After a Git deploy the tree is handed to the site's user and `.git` is taken back for root. Each step's failure was discarded, so a deploy could finish green with a site that could not write its own files, or with a repository the application could replace. A failed step now fails the deploy and removes the half-prepared release. A document root created by diagnostics that cannot be handed to the site's user is reported as an error too.
+
+## [2.262.0]
+
+### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
+
+Two minutes after a deploy the panel watches the container and, if it dies, redeploys the previous image. It took the newest earlier successful deploy even when that one was a Docker Compose deploy or had no image, so the rollback aimed at something the agent refuses and skipped an older image that would have worked. And when the rollback failed, or there was nothing to roll back to, nobody was told. It now skips deploys without an image of their own, and raises a critical panel notification when the container is down and the rollback failed or has no target.
+
+### Fixed — turning SFTP off could report success with the account still on the server
+
+When the operating system refused to remove the site's SFTP user or group (a process still running as it, for example), the agent only logged a warning and answered success. The panel then cleared the SFTP flag, and the next enable failed on the leftover group. A failed removal is now an error, the flag stays set, and turning SFTP off again retries it. An account that is already gone still counts as removed.
+
+### Fixed — a backup verification that errored out raised no alert
+
+The scheduled verifier raised an alert only when a check failed. A run that errored (the agent timed out, was unreachable or refused the restore) was recorded as failed and logged, and because the verifier skips any backup that already has a verification row, it was never retried and nobody was told. It now raises the same "Backup verification failed" alert, with the error, as a failed check.
+
+## [2.261.0]
+
+### Fixed — a failed Git deploy left GitHub showing "pending" and told nobody
+
+Only a failed container swap cleared the GitHub commit status and raised a notification. A failure in the clone, the compose step, stack detection, the build or a refusal left the status pending forever and sent nothing. Every failed deploy, manual or scheduled, now clears the pending status (on the repository's HEAD when there is no commit) and raises a panel and channel notification.
+
+### Fixed — a webhook ping or tag push deployed the configured branch
+
+GitHub's `ping` event, a tag push and any other non-push event were treated like a push and deployed the branch. They are now ignored.
+
+### Fixed — rolling back to an entry with no image marked a healthy deploy as failed
+
+Rollback now refuses a history entry that has no image (a failed or compose entry) and leaves the running deploy alone. Removing a Git deploy no longer treats a failed preview read as "no previews".
+
+### Fixed — preview deploys read a failed lookup as "free"
+
+A failed port read, predecessor-row read or domain-occupancy check on a preview deploy was read as "nothing there". They now refuse the deploy, or drop the domain, instead of reusing a port or a domain that is in use.
+
+### Fixed — removing a stack deleted the record although the server never confirmed the teardown
+
+If the agent did not confirm the teardown, the stack's record is now kept so the remove can be retried (HTTP 409).
+
+### Fixed — a compose deploy failed after 60 s and deleted its record while the agent kept pulling
+
+Creating or updating a stack, restoring its previous version, and deploying a compose app waited 60 s for the agent, but the agent allows up to 300 s per image pull. On a slow pull the panel gave up, deleted the new stack's row and left the containers running. The wait is now 270 s, and on a timeout the panel answers 504 "still deploying", keeps the row and does not restore the previous version.
+
+## [2.260.0]
+
+### Fixed — renaming a Node/Python site left its app on the old name
+
+The app's systemd unit is named after the domain and points at `/var/www/{domain}`. A domain rename moved the directory and the vhost but not the unit, so the app kept running (or, after a restart, crash-looped) against a path that no longer existed, and SFTP enable/disable could no longer find it. The rename now writes the unit under the new name with its paths, description and journal identifier updated, removes the old one and starts the new one only if the old one was running. If that step fails the rename still succeeds and says so. On an SFTP site the account move kills the account's processes, so whether the app was running is read before it.
+
+### Fixed — a database restore into a container without its client said "Broken pipe" or nothing
+
+Docker reports "executable file not found" for `docker exec -i` on stdout, not stderr, and the agent read only stderr. A MongoDB restore of a larger archive therefore answered "stdin write error: Broken pipe", and a MySQL or PostgreSQL restore answered "exited with 126 and produced no error output". The restore now reports the client's own sentence, and the write error only when the client has none.
+
+### Fixed — a migration's database import could report success after failing
+
+The import ran `psql` without `ON_ERROR_STOP`, so a failed statement left a half-imported database and exit code 0, and any failure whose stderr lacked the capital word "ERROR" (a client that could not start, psql's own "psql: error: ...") was answered "Imported". Any failure now fails the import, PostgreSQL imports run in one transaction that rolls back, and the database password goes to the client through an env file instead of the command line.
+
+### Fixed — disabling SFTP could delete the site's files when the jail's mount unit was gone
+
+The jail holds a bind mount of the site, kept by a systemd mount unit. Teardown stopped that unit, but when the unit file was already missing it went straight on to `rm -rf` of the jail, and `rm -rf` through a standing bind mount empties the mounted site (`--one-file-system` does not help: same device). Teardown now reads the host's mount table when the unit is missing, unmounts a standing mount itself, and refuses to remove the jail if it cannot get rid of it. Proven on a Debian 13 VPS: with the unit file moved away and the mount standing, disabling SFTP unmounted it and the site kept its files.
+
+## [2.259.0]
+
+### Fixed — a failed "enable SFTP" left a half-made account behind
+
+- When enabling per-site SFTP failed after the system account was created (the jail folder, the bind mount, the ownership change or the owner marker), the account, its group, the jail and the new owner of the site folder stayed, while the panel kept SFTP switched off. The next try took a new account number, so nothing ever cleaned the first one up, and the site's files belonged to an account its web server did not run as. The agent now undoes everything it made in that attempt and says so in the error. Proven on a Debian 13 VPS: the old agent left the account, group, jail and a re-owned folder; the new one left nothing, and a retry, then a disable, worked.
+- The panel side had the same gap: if saving the site row failed after the agent made the account, the account stayed with SFTP shown as off; if the web-server pool rebuild failed, SFTP was shown as on over a pool that could not write the files, and a retry only said "already enabled". The panel now undoes the account (and the pool, the row) in both cases and returns the original error. Proven on a Debian 13 VPS by provoking both failures (a trigger that makes the row update fail; a broken nginx config that makes the rebuild fail): each left no account, group, mount or marker, the folder back on the web user, SFTP shown as off, and the next try worked.
+
+### Fixed — a running Node/Python app stayed on the old account when SFTP was switched on or off
+
+- Enabling SFTP moved a site's files to its own account but left the app's service on the shared web user, so the app could no longer read its code. Disabling removed the account while the service (which restarts itself) still named it. The agent now moves the service to the site's account on enable and back to the web user before the account is removed on disable, restarting it only if it was running. Proven on a Debian 13 VPS with a running Python app: after enable the service ran as the site's account and answered; after disable it ran as the web user again, without a restart loop and with no account left (the old agent left it on the web user).
+
+### Fixed — a cron job the server would not schedule was saved and shown as enabled
+
+- The panel and the agent each had their own list of forbidden commands, and the agent's is stricter (for example `> /var/...`, `curl`, `wget`). A job only the agent refused was saved, listed as enabled and never ran; only an agent log line said why. The panel now asks the agent before saving or editing a job and refuses it with the reason. A remote server with an older agent keeps the old behaviour until it is updated.
+
+## [2.258.0]
+
+### Fixed — a firewall installed after the agent started was never noticed
+
+- The agent worked out once, at its first use, which firewall the host runs, and kept the answer until restart. On a fresh Debian host where the agent started before `ufw` existed, that answer was "none": Diagnostics kept reporting "No firewall is active" after ufw was installed and enabled, and service installers opened no ports. It now looks at every call. Reproduced on a Debian 13 VPS (released agent stays on "none" after ufw is enabled, the fixed one clears it at once).
+
+### Fixed — the process list showed threads as processes (found testing sysinfo 0.40)
+
+- With the new sysinfo, `/system/processes` (the Dashboard's top processes) listed every thread as its own entry, so the top 20 could repeat one process under names like `tokio-rt-worker`, each with the whole process's memory. Threads are no longer collected, which also makes the walk cheaper. Run on a fresh Debian 13 VPS together with `/system/info`, `/system/network` and the phone-home check-in, which all returned correct figures.
+
+### Changed — building from source needs Rust 1.95+
+
+- The agent moved to sysinfo 0.40 (#202), which needs rustc 1.95. `setup.sh` and `update.sh` accepted whatever Rust was installed and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built binaries) need no Rust. Host figures that cannot be read (uptime, load average, disks, temperature, network list) now report zero or nothing instead of aborting the request.
+
+## [2.257.0]
+
+### Changed — building from source needs Node.js 20.19+ (or 22.12+)
+
+- The frontend moved to Vite 8, which needs it. `setup.sh` and `update.sh` accepted any Node already on the server and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built frontend) need no Node. Dependency bumps: tera 2, TypeScript 7, axum-server 0.9, base64 0.23.
+
+### Fixed — a site could only ever have one domain alias, and aliases were lost on any vhost rewrite (#191)
+
+- Adding a second alias failed with "Could not find server_name directive": the first alias had changed the line the second one was looked up by. Removing an alias also deleted that text from the whole vhost file, so a name that was part of a longer one (or of another directive) was damaged, and a failed `nginx -t` after a removal still reported success.
+- The aliases lived only in the vhost file, and every change that renders the vhost anew (a setting, a certificate issue or renewal, a deploy) wrote the site's own name alone. They are now read back from the file being replaced and kept. A TLS site now names them in both server blocks, as before.
+
+### Added — wildcard aliases (`*.example.com`) for administrators (#191)
+
+- An administrator can add `*.zone` as an alias, so every name under the zone that no other vhost names reaches the site. The zone must be a real domain with at least two labels (`*.com` is refused), reserved panel domains are refused, and a name written exactly on another vhost still wins over the wildcard in nginx. Browsers only trust HTTPS on a wildcard name if the site's certificate covers it (a wildcard certificate through DNS-01).
+
+## [2.256.1]
+
+### Security — updated the email library (lettre 0.11.26)
+
+- Five advisories published against lettre on 2026-12-09 (RUSTSEC-2026-0665 to 0669: SMTP command and header injection, denial of service, path traversal in the file transport). The panel uses it to send mail over SMTP; the file transport and custom header names are not used.
+
+### Fixed — a failed database restore was reported as a "corrupt archive" instead of the real error
+
+- When the database client stopped early during a restore (a SQL error, a wrong object in the dump), the decompressor was cut off and the panel blamed the backup file, hiding the error the database printed. The restore now shows the database's own message; a really truncated or damaged archive is still reported as one.
+
+### Fixed — the Ollama pull progress line showed terminal control characters
+
+- Found on a real server while testing 2.256.0: `ollama pull` ends its progress text with clear-line and cursor sequences, and the dialog showed them as garbage. They are removed.
+
+## [2.256.0]
+
+### Fixed — backups made faster than the verifier could check were never verified (#192)
+
+- The automatic backup verification took a fixed handful of backups (3 site, 3 database, 2 volume, newest first) every 6 hours. A policy that writes more backups than that per 6 hours built up an unchecked backlog, and the older backups aged out of the 7-day window without ever being verified. The verifier now works through every unchecked backup of the last 7 days, in batches, with a bound per run so one unreachable server cannot stall it.
+
+### Fixed — pulling a large Ollama model failed with a timeout while the download went on
+
+- Pressing Pull on a model of a few GB waited for the whole download inside one request, and the panel (60 seconds) or the browser gave up first. The agent now starts the download in the background and answers at once; the dialog shows the live progress line, and reopening it during a download picks the download up again. One model at a time per container; a download that stalls for an hour is stopped. A failed pull now shows the error `ollama` printed (for example, an unknown model name).
+
+## [2.255.0]
+
+### Fixed — databases that belong to a stack could not be backed up by hand, and their backups were hidden (#205)
+
+- A database created for a stack (not for a site) appeared as a Quick Backup button, but pressing it answered "Database not found". Its backups, once made by a schedule, were missing from the DB Backups tab, could not be restored or deleted from there, and were never checked by the automatic verification. All of these now treat a stack's database like a site's. The onboarding "set up backups" step also counts them. (Scheduled policies already included them.) The Terraform database listing (`/api/iac/resources/databases`) also omitted them and now includes them.
+
+### Fixed — a backup that took longer than 60 seconds was recorded as failed
+
+- The panel stopped waiting for the agent after 60 seconds, but the agent kept working. A site of about 1.2 GB needs ~75 seconds, so its archive was written to disk while the backup was shown as failed (and the schedule then took a second one). The same 60-second limit applied to database dumps, backup verification, restoring after a failed deploy, the snapshot before a deploy or before deleting a site, volume restores, and installing a Docker app (a slow image pull failed the install). Scheduled and background work now waits up to 11 minutes; actions you wait on in the browser wait up to 4.5 minutes, just under the 5-minute limit of the web server in front of the panel.
+
+## [2.254.0]
+
+### Fixed — site backups with a live SQLite database (#183)
+
+- A SQLite database inside a site was copied while it was being written, so the backup could fail ("file changed as we read it") or hold a database that does not open. The agent now takes a consistent snapshot with `sqlite3` and puts that in the archive. Installing and updating add the `sqlite3` package. Thanks to @bakiyuku.
+- A log or session file that changes during the backup no longer fails it.
+- **A backup now fails instead of being incomplete** when `sqlite3` is missing, the database stays locked, or the database belongs to another user than the site (for example one written by a root cron job).
+- A database in WAL mode comes back from a restore in the default journal mode; most applications switch WAL on again by themselves.
+- The agent service gets `MemoryHigh=384M`, so snapshotting a large database slows down instead of running into the memory limit.
+
+### Fixed — the agent could crash when two tasks looked up a system user at once
+
+- The released binaries use a C library (musl) where the usual user and group lookup is not safe to call from several threads, and the agent did call it that way. Two file, backup or cron operations starting at the same moment could kill the agent with a segmentation fault; systemd restarted it, and the operation in progress was lost.
+
+## [2.253.0]
+
+### Fixed — the WAF could not be enabled on Ubuntu and Debian (#204)
+
+- Enabling the WAF on a site failed with `/etc/modsecurity/crs/rules/*.conf: Not able to open file`. The distribution's own rule package was mistaken for DockPanel's download, so the rules were never fetched. They now go to `/etc/modsecurity/dockpanel-crs`. **If you hit this:** update, then enable the WAF on the site again.
+- If you worked around it with a symlink at `/etc/modsecurity/crs/rules`, it keeps working with the distribution's rules. To get DockPanel's set, remove the symlink and enable the WAF again.
+- New downloads are OWASP CRS 4.25.2 (was 4.25.0), checked against a known SHA-256. Its rule 901181 is left out because ModSecurity older than 3.0.16 cannot load it; as a result XML attribute values are inspected.
+- The WAF install now fails with the reason when the rules cannot be downloaded, instead of reporting success.
+
+### Fixed — the WAF did not look inside JSON or XML request bodies
+
+- Attacks sent as JSON or XML passed even in prevention mode, on every server where the WAF was working. **Switch the WAF mode (or disable and enable it) on each protected site** to apply the fix. A request that says it is JSON or XML but cannot be parsed is now refused with 400 in prevention mode.
+
+### Fixed — held APT packages were shown as not installed (#206)
+
+- A package held with `apt-mark hold` reads as installed again.
+
+### Fixed — encrypted database backups failed verification and restore drills (#203)
+
+- Verification and restore drills never decrypted the backup, so every encrypted database backup was reported as failed. Restoring them worked. **Press Verify again** on backups already marked failed; they are not re-checked by themselves. Remote servers need their agent updated.
+- The SHA-256 shown for an encrypted backup was that of the unencrypted dump. It is now that of the file kept and uploaded. Backups made earlier keep the old value.
+- Encrypting or restoring a large encrypted dump could exceed the agent's memory limit and kill it, leaving the unencrypted dump on disk. The file is now processed in small pieces.
+- Verifying a database backup may take up to 7 minutes instead of failing after 60 seconds.
+
+## [2.252.0]
+
+### Fixed — saving the SMTP notification settings removed the mail server (#193)
+
+Update before you save SMTP settings on a server that runs DockPanel's mail server.
+
+- On Debian and Ubuntu, saving them installed `msmtp-mta`, which made apt **uninstall Postfix**. Only `msmtp` is installed now.
+- **If this happened to you:** after updating, open **Mail** and click **Install** again. This puts Postfix back; your mail domains and mailboxes are kept.
+- PHP `mail()` was also broken on any server where SMTP settings had been saved: the setting written for it never worked. It is removed on update, so PHP uses the server's own mail again. The SMTP settings are for the panel's own emails.
+
+### Fixed — scheduled backup policies never backed up volumes (#192)
+
+- A policy with **Volumes** ticked made no volume backups and still reported success. It now backs up the Docker volumes of your apps and stacks, and a failure to list them raises the usual alert. Remote servers need their agent updated.
+- Volumes with a dot in the name or a long name are accepted, and a volume backup may run for up to 10 minutes instead of failing after 60 seconds.
+- Retention now counts per container name, so updating an app no longer leaves the old container's archives behind.
+- Not covered: apps deployed from a template keep their data in host folders, which no policy backs up. The policy form and the guide now say so.
+
 ### Fixed — SFTP on the RHEL family (AlmaLinux, Rocky)
 
 - **Enabling SFTP failed** with "Operation failed": `useradd` tried to create the account's home itself and SELinux refused it. Each failed attempt also left an unused `sftpNNNNN` account behind. Those accounts have no password and cannot log in; remove them with `userdel` if you want them gone.

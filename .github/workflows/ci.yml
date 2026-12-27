@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -103,6 +103,13 @@ jobs:
       - name: Build MCP
         run: cargo build --release --manifest-path panel/mcp/Cargo.toml
 
+      # The release generates these; run it here so a break shows before a tag.
+      - name: Generate SBOMs
+        run: |
+          for d in agent backend cli mcp; do
+            python3 scripts/sbom.py panel/$d dockpanel-$d > /dev/null
+          done
+
       - name: Report binary sizes
         run: |
           echo "| Binary | Size |" >> $GITHUB_STEP_SUMMARY
@@ -119,7 +126,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -203,7 +210,7 @@ jobs:
         run: cd panel/mcp && cargo audit
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
 
@@ -301,6 +308,17 @@ jobs:
       # that one sentence (#90, #91, #92), so the contract is worth a job.
       - name: An agent that answers is not an agent that is offline
         run: bash tests/agent-error-propagation-pin-e2e.sh
+
+      # `AgentHandle::post` gives up after 60s while the agent keeps working, so a
+      # 75s site backup existed on disk and was recorded as failed. Every long
+      # backup / restore / verify / app-deploy call has to use a named budget.
+      - name: Long agent operations are not cut at 60 seconds
+        run: bash tests/backend-long-ops-timeout-pin-e2e.sh
+
+      # A database owned by a stack (site_id NULL) must reach the manual backup, the
+      # list, restore, delete and the verifier, not only the scheduled policy (#205).
+      - name: Stack-owned databases are backed up like site databases
+        run: bash tests/stack-database-backups-pin-e2e.sh
 
   backup-dest-git-env:
     name: Destination + Deploy Env Contracts

@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; crs?: { installed: string | null; bundled: string; upgrade_available: boolean } | null }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -230,10 +230,6 @@ export default function Settings() {
   // Auto-healing
   const [autoHealEnabled, setAutoHealEnabled] = useState(false);
   const [autoHealReclaim, setAutoHealReclaim] = useState(false);
-  const [reverseProxy, setReverseProxy] = useState("nginx");
-  const [traefikInstalling, setTraefikInstalling] = useState(false);
-  const [showTraefikEmail, setShowTraefikEmail] = useState(false);
-  const [traefikEmail, setTraefikEmail] = useState("admin@example.com");
 
   // PowerDNS
   const [pdnsApiUrl, setPdnsApiUrl] = useState("");
@@ -384,7 +380,6 @@ export default function Settings() {
       setSmtpEncryption(data.smtp_encryption || "starttls");
       setAutoHealEnabled(data.auto_heal_enabled === "true");
       setAutoHealReclaim(data.auto_heal_docker_reclaim === "true");
-      setReverseProxy(data.reverse_proxy || "nginx");
       setPdnsApiUrl(data.pdns_api_url || "");
       setPdnsApiKey(data.pdns_api_key || "");
       setOauthCreds(Object.fromEntries(OAUTH_PROVIDERS.map(p => [p.id, {
@@ -423,14 +418,6 @@ export default function Settings() {
     setPendingConfirm(null);
     try {
       switch (type) {
-        case "traefik_uninstall": {
-          setTraefikInstalling(true);
-          await api.post("/traefik/uninstall");
-          setReverseProxy("nginx");
-          setMessage({ text: "Switched to nginx", type: "success" });
-          setTraefikInstalling(false);
-          break;
-        }
         case "import_config": {
           if (!data) break;
           await api.post("/settings/import", data.config);
@@ -447,7 +434,6 @@ export default function Settings() {
       }
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Action failed", type: "error" });
-      if (type === "traefik_uninstall") setTraefikInstalling(false);
     }
   };
 
@@ -708,9 +694,9 @@ export default function Settings() {
       )}
 
       {/* Issue #120: this used to be an inline bar rendered here, at the top of
-          the page. The Reverse Proxy control that arms it sits near the bottom,
-          so switching back to nginx looked like it did nothing at all. It is a
-          portalled dialog now — see components/ConfirmDialog. */}
+          the page, while the control that armed it sat near the bottom, so a
+          confirmation looked like it did nothing at all. It is a portalled
+          dialog now — see components/ConfirmDialog. */}
       {pendingConfirm && (
         <ConfirmDialog
           label={pendingConfirm.label}
@@ -839,92 +825,6 @@ export default function Settings() {
                   </button>
                 </div>
               </>
-            )}
-          </div>
-        </div>
-
-        {/* Reverse Proxy — Traefik option */}
-        <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
-          <div className="px-5 py-3 border-b border-dark-600">
-            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Reverse Proxy</h3>
-            <p className="text-xs text-dark-200 mt-0.5">Choose nginx or Traefik for Docker app routing</p>
-          </div>
-          <div className="p-5 space-y-4">
-            <div className="flex items-center gap-4">
-              <button
-                onClick={async () => {
-                  if (reverseProxy === "traefik") {
-                    setPendingConfirm({ type: "traefik_uninstall", label: "Switch back to nginx? Existing Docker apps with domains will need redeployment." });
-                  }
-                }}
-                className={`flex-1 px-4 py-3 rounded-lg border text-sm font-mono text-center transition-colors ${reverseProxy === "nginx" ? "border-rust-500 bg-rust-500/10 text-rust-400" : "border-dark-600 bg-dark-900 text-dark-300 hover:border-dark-400 cursor-pointer"}`}
-              >
-                <div className="font-bold">nginx</div>
-                <div className="text-xs text-dark-400 mt-1">Default, serves PHP/static + proxy</div>
-              </button>
-              <button
-                onClick={() => {
-                  if (reverseProxy === "nginx") {
-                    setShowTraefikEmail(true);
-                    setTraefikEmail("admin@example.com");
-                  }
-                }}
-                disabled={traefikInstalling || showTraefikEmail}
-                className={`flex-1 px-4 py-3 rounded-lg border text-sm font-mono text-center transition-colors ${reverseProxy === "traefik" ? "border-rust-500 bg-rust-500/10 text-rust-400" : "border-dark-600 bg-dark-900 text-dark-300 hover:border-dark-400 cursor-pointer"} disabled:opacity-50`}
-              >
-                <div className="font-bold">{traefikInstalling ? "Installing..." : "Traefik"}</div>
-                <div className="text-xs text-dark-400 mt-1">Docker-native, auto-SSL, dashboard</div>
-              </button>
-            </div>
-            {showTraefikEmail && (
-              <div className="flex items-center gap-2 mt-3 px-1">
-                <label className="text-xs text-dark-300">ACME email for Let's Encrypt:</label>
-                <input
-                  type="email"
-                  value={traefikEmail}
-                  onChange={(e) => setTraefikEmail(e.target.value)}
-                  onKeyDown={async (e) => {
-                    if (e.key === "Enter") {
-                      if (!traefikEmail.includes("@") || !traefikEmail.includes(".")) { setMessage({ text: "Invalid email address", type: "error" }); return; }
-                      setShowTraefikEmail(false);
-                      setTraefikInstalling(true);
-                      try {
-                        await api.post("/traefik/install", { acme_email: traefikEmail });
-                        setReverseProxy("traefik");
-                        setMessage({ text: "Traefik installed and active", type: "success" });
-                      } catch (err) { setMessage({ text: err instanceof Error ? err.message : "Failed", type: "error" }); }
-                      finally { setTraefikInstalling(false); }
-                    }
-                    if (e.key === "Escape") setShowTraefikEmail(false);
-                  }}
-                  autoFocus
-                  className="flex-1 px-3 py-1.5 bg-dark-900 border border-dark-500 rounded text-sm text-dark-100"
-                  placeholder="you@example.com"
-                />
-                <button
-                  onClick={async () => {
-                    if (!traefikEmail.includes("@") || !traefikEmail.includes(".")) { setMessage({ text: "Invalid email address", type: "error" }); return; }
-                    setShowTraefikEmail(false);
-                    setTraefikInstalling(true);
-                    try {
-                      await api.post("/traefik/install", { acme_email: traefikEmail });
-                      setReverseProxy("traefik");
-                      setMessage({ text: "Traefik installed and active", type: "success" });
-                    } catch (err) { setMessage({ text: err instanceof Error ? err.message : "Failed", type: "error" }); }
-                    finally { setTraefikInstalling(false); }
-                  }}
-                  className="px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium"
-                >Install</button>
-                <button onClick={() => setShowTraefikEmail(false)} className="px-3 py-1.5 bg-dark-600 text-dark-200 rounded text-xs font-medium">Cancel</button>
-              </div>
-            )}
-            {reverseProxy === "traefik" && (
-              <div className="text-xs text-dark-300 space-y-1 pl-4 border-l-2 border-rust-500/30">
-                <p>Traefik handles Docker app routing via container labels</p>
-                <p>Auto-SSL via Let's Encrypt (no manual cert provisioning)</p>
-                <p>Dashboard: <a href="http://127.0.0.1:8080" target="_blank" rel="noreferrer" className="text-rust-400 hover:text-rust-300">http://127.0.0.1:8080</a></p>
-                <p>Sites (PHP/static) still use nginx</p>
-              </div>
             )}
           </div>
         </div>
@@ -1626,6 +1526,24 @@ export default function Settings() {
                 } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
               }} className={`relative w-11 h-6 rounded-full transition-colors ${settings.security_geo_alert_enabled !== "false" ? "bg-rust-500" : "bg-dark-600"}`}>
                 <div className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-transform ${settings.security_geo_alert_enabled !== "false" ? "translate-x-5.5 left-0.5" : "left-0.5"}`} />
+              </button>
+            </div>
+            {/* Geo-IP lookup */}
+            <div className="px-5 py-3 flex items-center justify-between">
+              <div>
+                <p className="text-sm text-dark-100">Geo-IP Lookup</p>
+                <p className="text-xs text-dark-400">Look up the country and provider of sign-in addresses at ip-api.com. The address is sent over plain HTTP. Off: alerts for new addresses still fire, without a location</p>
+              </div>
+              <button onClick={async () => {
+                const current = settings.security_geo_lookup_enabled !== "false";
+                const newVal = !current;
+                try {
+                  await api.put("/settings", { security_geo_lookup_enabled: newVal ? "true" : "false" });
+                  setSettings(prev => ({ ...prev, security_geo_lookup_enabled: newVal ? "true" : "false" }));
+                  setMessage({ text: `Geo-IP lookup ${newVal ? "enabled" : "disabled"}`, type: "success" });
+                } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
+              }} className={`relative w-11 h-6 rounded-full transition-colors ${settings.security_geo_lookup_enabled !== "false" ? "bg-rust-500" : "bg-dark-600"}`}>
+                <div className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-transform ${settings.security_geo_lookup_enabled !== "false" ? "translate-x-5.5 left-0.5" : "left-0.5"}`} />
               </button>
             </div>
             {/* Session Recording */}
@@ -2799,6 +2717,27 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     setSvcPendingConfirm({ service, label });
   };
 
+  // Swaps the OWASP rule set under live sites; the agent has nginx parse the new rules
+  // and puts the old ones back if nginx refuses. Progress comes through the same log
+  // the installs use.
+  const upgradeWafRules = async () => {
+    setInstalling("waf-rules");
+    setInstallId(null);
+    setMsg({ text: "", type: "" });
+    try {
+      const result = await api.post<{ install_id?: string }>("/services/upgrade/waf-rules", {});
+      if (result.install_id) {
+        setInstallId(result.install_id);
+      } else {
+        refreshStatus();
+        setInstalling(null);
+      }
+    } catch (e) {
+      setMsg({ text: e instanceof Error ? e.message : "Rule update failed", type: "error" });
+      setInstalling(null);
+    }
+  };
+
   const executeUninstall = async () => {
     if (!svcPendingConfirm) return;
     const { service, label } = svcPendingConfirm;
@@ -2852,7 +2791,7 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     { id: "redis", label: "Redis", desc: "In-memory cache and data store for PHP applications", field: "redis", checkInstalled: (s: ServiceStatus) => s?.redis?.installed, checkRunning: (s: ServiceStatus) => s?.redis?.running, extra: () => null },
     { id: "nodejs", label: "Node.js", desc: "JavaScript runtime for builds, SSR, and npm packages", field: "nodejs", checkInstalled: (s: ServiceStatus) => s?.nodejs?.installed, checkRunning: () => null, extra: () => null },
     { id: "composer", label: "Composer", desc: "PHP dependency manager for Laravel, Symfony, Drupal", field: "composer", checkInstalled: (s: ServiceStatus) => s?.composer?.installed, checkRunning: () => null, extra: () => null },
-    { id: "waf", label: "WAF (ModSecurity)", desc: "Web Application Firewall with OWASP CRS — blocks SQL injection, XSS, and OWASP Top 10", field: "waf", checkInstalled: (s: ServiceStatus) => s?.waf?.installed, checkRunning: () => null, extra: () => null },
+    { id: "waf", label: "WAF (ModSecurity)", desc: "Web Application Firewall with OWASP CRS — blocks SQL injection, XSS, and OWASP Top 10", field: "waf", checkInstalled: (s: ServiceStatus) => s?.waf?.installed, checkRunning: () => null, extra: (s: ServiceStatus) => (s?.waf?.crs?.installed ? `CRS ${s.waf.crs.installed}` : null) },
     { id: "cloudflared", label: "Cloudflare Tunnel", desc: "Expose sites without port forwarding — zero-trust access via Cloudflare's network", field: "cloudflared", checkInstalled: (s: ServiceStatus) => s?.cloudflared?.installed, checkRunning: (s: ServiceStatus) => s?.cloudflared?.running, extra: () => null },
     { id: "sshpass", label: "sshpass", desc: "Required for password-authenticated SFTP backup destinations — not needed for SSH-key or S3 destinations", field: "sshpass", checkInstalled: (s: ServiceStatus) => s?.sshpass?.installed, checkRunning: () => null, extra: () => null },
   ];
@@ -2946,6 +2885,13 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                   {unavailableReason && (
                     <p className="text-[10px] text-warn-400 mt-1">{unavailableReason}</p>
                   )}
+                  {svc.id === "waf" && installed && status?.waf?.crs?.upgrade_available && (
+                    <p className="text-[10px] text-warn-400 mt-1">
+                      Rules {status.waf.crs.installed ? `CRS ${status.waf.crs.installed}` : "of an unknown version"}; CRS {status.waf.crs.bundled} is available.
+                      Updating swaps the rules under every WAF site. nginx checks them first and the old rules are put back if it refuses.
+                      Sites in prevention mode may start blocking requests they allowed before.
+                    </p>
+                  )}
                   {svc.id === "powerdns" && !installed && (
                     <div className="flex items-center gap-1.5 mt-2">
                       <span className="text-[10px] text-dark-400 uppercase tracking-wider">Backend</span>
@@ -2979,6 +2925,15 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                 ) : installed ? (
                   <div className="flex items-center gap-2 shrink-0 ml-3">
                     <span className="text-[10px] text-dark-300 uppercase tracking-wider">Installed</span>
+                    {svc.id === "waf" && status?.waf?.crs?.upgrade_available && (
+                      <button
+                        onClick={upgradeWafRules}
+                        disabled={uninstalling !== null || installing !== null}
+                        className="px-2.5 py-1 bg-rust-500 text-white rounded-lg text-[10px] font-medium hover:bg-rust-600 disabled:opacity-50"
+                      >
+                        {installing === "waf-rules" ? "Updating..." : "Update rules"}
+                      </button>
+                    )}
                     {(
                       <button
                         onClick={() => uninstall(svc.id, svc.label)}

@@ -374,21 +374,31 @@ async fn remove_ssh_key(
 
 async fn auto_updates_status() -> Result<Json<serde_json::Value>, ApiErr> {
     // `services::pkg` maps this onto `dnf-automatic` on the RHEL family.
-    let installed = crate::services::pkg::is_installed("unattended-upgrades").await;
-
-    let enabled = if installed {
-        tokio::fs::read_to_string("/etc/apt/apt.conf.d/20auto-upgrades")
-            .await
-            .map(|c| c.contains("\"1\""))
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let pkg_installed = crate::services::pkg::is_installed("unattended-upgrades").await;
+    let configured = crate::services::host_env::is_auto_updates_enabled().await;
+    let (installed, enabled) =
+        if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+            // On Fedora 41+, `dnf5-plugin-automatic` provides `dnf5-automatic.timer`
+            // without owning the literal `dnf-automatic` RPM name; an active timer
+            // proves the package is present.
+            (pkg_installed || configured, configured)
+        } else {
+            (pkg_installed, pkg_installed && configured)
+        };
 
     Ok(Json(serde_json::json!({ "installed": installed, "enabled": enabled })))
 }
 
 async fn enable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
+    // The RHEL family has no `/etc/apt`: its timer is `dnf-automatic`'s.
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        crate::services::host_env::enable_rpm_auto_updates()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        tracing::info!("Auto-updates enabled (dnf-automatic)");
+        return Ok(ok("Automatic security updates enabled"));
+    }
+
     // Install unattended-upgrades if not present. Unsandboxed: apt-get install
     // writes to /var/lib/dpkg + /usr.
     let _ = safe_command_unsandboxed("sh", &[])
@@ -405,6 +415,14 @@ async fn enable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
 }
 
 async fn disable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        crate::services::host_env::disable_rpm_auto_updates()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        tracing::info!("Auto-updates disabled (dnf-automatic)");
+        return Ok(ok("Automatic security updates disabled"));
+    }
+
     let config = "APT::Periodic::Update-Package-Lists \"0\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
     tokio::fs::write("/etc/apt/apt.conf.d/20auto-upgrades", config).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {e}")))?;

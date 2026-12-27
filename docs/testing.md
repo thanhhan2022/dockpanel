@@ -1,6 +1,6 @@
 # How DockPanel Is Tested
 
-> **Reflects v2.251.0.** The version stamp, the template count and every
+> **Reflects v2.273.3.** The version stamp, the template count and every
 > assertion total on this page are checked against the source by
 > `tests/docs-claims-pin-e2e.sh`, so this page cannot quietly fall behind the
 > code it describes.
@@ -401,22 +401,23 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the current commit:
+survivable. Two-hundred-ten suites, **5512 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
-| `sftp-accounts-pin-e2e.sh` | 61 |
+| `external-db-servers-pin-e2e.sh` | 62 |
+| `sftp-accounts-pin-e2e.sh` | 111 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
-| `resource-mutation-audit-log-pin-e2e.sh` | 47 |
+| `resource-mutation-audit-log-pin-e2e.sh` | 48 |
 | `carry-sweep-pin-e2e.sh` | 89 |
 | `ssl-controls-pin-e2e.sh` | 145 |
 | `db-import-pin-e2e.sh` | 53 |
 | `mail-smtp-dkim-pin-e2e.sh` | 26 |
 | `mail-auth-autosleep-pin-e2e.sh` | 28 |
-| `site-backup-databases-pin-e2e.sh` | 52 |
-| `git-deploy-sandbox-pin-e2e.sh` | 42 |
-| `git-deploy-volumes-pin-e2e.sh` | 28 |
+| `site-backup-databases-pin-e2e.sh` | 57 |
+| `git-deploy-sandbox-pin-e2e.sh` | 56 |
+| `git-deploy-volumes-pin-e2e.sh` | 29 |
 | `ssl-correctness-pin-e2e.sh` | 97 |
 | `dns01-renewal-pin-e2e.sh` | 63 |
 | `acme-account-identity-pin-e2e.sh` | 20 |
@@ -438,24 +439,24 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `backup-destinations-git-env-pin-e2e.sh` | 37 |
 | `agent-refusal-status-pin-e2e.sh` | 34 |
 | `agent-sandbox-paths-pin-e2e.sh` | 11 |
-| `backup-lands-pin-e2e.sh` | 62 |
+| `backup-lands-pin-e2e.sh` | 65 |
 | `migration-analyze-async-pin-e2e.sh` | 28 |
 | `php-install-from-picker-pin-e2e.sh` | 43 |
 | `provision-log-ownership-pin-e2e.sh` | 41 |
 | `backup-truth-pin-e2e.sh` | 54 |
-| `scheme-and-import-pin-e2e.sh` | 35 |
-| `domain-claim-pin-e2e.sh` | 60 |
+| `scheme-and-import-pin-e2e.sh` | 33 |
+| `domain-claim-pin-e2e.sh` | 56 |
 | `mail-authorisation-pin-e2e.sh` | 30 |
 | `mail-client-view-pin-e2e.sh` | 23 |
 | `mail-sender-identity-pin-e2e.sh` | 38 |
-| `ownership-delete-pin-e2e.sh` | 44 |
+| `ownership-delete-pin-e2e.sh` | 43 |
 | `compose-stack-pin-e2e.sh` | 56 |
 | `container-identity-pin-e2e.sh` | 45 |
 | `unattended-host-scope-pin-e2e.sh` | 118 |
 | `status-page-gate-pin-e2e.sh` | 52 |
 | `site-transfer-visibility-pin-e2e.sh` | 21 |
 | `suspend-restore-pin-e2e.sh` | 18 |
-| `site-disabled-stays-offline-pin-e2e.sh` | 19 |
+| `site-disabled-stays-offline-pin-e2e.sh` | 26 |
 | `terminal-scope-signed-pin-e2e.sh` | 15 |
 | `logs-scope-signed-pin-e2e.sh` | 10 |
 | `client-role-honesty-pin-e2e.sh` | 28 |
@@ -481,8 +482,8 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `apt-lock-wait-pin-e2e.sh` | 11 |
 | `ufw-enable-ssh-pin-e2e.sh` | 11 |
 | `ship-gate-pin-e2e.sh` | 19 |
-| `app-template-images-pin-e2e.sh` | 20 |
-| `app-volume-ownership-pin-e2e.sh` | 38 |
+| `app-template-images-pin-e2e.sh` | 26 |
+| `app-volume-ownership-pin-e2e.sh` | 39 |
 | `theme-contrast-pin-e2e.sh` | 27 |
 | `db-schema-browser-pin-e2e.sh` | 23 |
 | `client-surface-gating-pin-e2e.sh` | 38 |
@@ -498,6 +499,7 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `reachable-controls-pin-e2e.sh` | 37 |
 | `clearable-fields-pin-e2e.sh` | 27 |
 | `deploy-gate-coverage-pin-e2e.sh` | 15 |
+| `deploy-incident-gate-scope-pin-e2e.sh` | 7 |
 | `site-runtime-workdir-pin-e2e.sh` | 10 |
 | `site-clone-root-pin-e2e.sh` | 3 |
 | `web-owner-everywhere-pin-e2e.sh` | 13 |
@@ -508,15 +510,16 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `published-docs-truth-pin-e2e.sh` | 17 |
 | `ssrf-url-guard-pin-e2e.sh` | 12 |
 | `upload-refusal-pin-e2e.sh` | 23 |
-| `rename-carries-backups-pin-e2e.sh` | 42 |
+| `rename-carries-backups-pin-e2e.sh` | 63 |
 | `monitors-honest-reads-pin-e2e.sh` | 33 |
-| `certificate-registry-pin-e2e.sh` | 127 |
+| `certificate-registry-pin-e2e.sh` | 126 |
 | `oauth-csrf-pin-e2e.sh` | 17 |
 | `rhel-site-creation-pin-e2e.sh` | 27 |
 | `graceful-shutdown-timeout-pin-e2e.sh` | 7 |
 | `scan-alert-resolve-pin-e2e.sh` | 23 |
 | `pdns-install-scope-pin-e2e.sh` | 10 |
 | `dns-zone-owner-pin-e2e.sh` | 10 |
+| `superseded-socket-pin-e2e.sh` | 11 |
 | `peer-admin-and-cron-label-pin-e2e.sh` | 14 |
 | `cron-package-declared-pin-e2e.sh` | 6 |
 | `git-deploy-pre-build-rce-pin-e2e.sh` | 35 |
@@ -530,13 +533,13 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `registry-pull-credentials-pin-e2e.sh` | 7 |
 | `update-connection-resilience-pin-e2e.sh` | 7 |
 | `admin-peer-account-protection-pin-e2e.sh` | 20 |
-| `backup-encryption-integrity-pin-e2e.sh` | 18 |
+| `backup-encryption-integrity-pin-e2e.sh` | 22 |
 | `cli-password-args-pin-e2e.sh` | 18 |
 | `secrets-mask-value-boundary-pin-e2e.sh` | 10 |
 | `escalation-user-route-scope-pin-e2e.sh` | 13 |
 | `git-clone-ssrf-pin-e2e.sh` | 16 |
 | `timeout-orphan-kill-on-drop-pin-e2e.sh` | 36 |
-| `security-firewalld-ssh-include-pin-e2e.sh` | 24 |
+| `security-firewalld-ssh-include-pin-e2e.sh` | 25 |
 | `database-icc-reconcile-and-file-download-pin-e2e.sh` | 11 |
 | `git-blind-chown-and-restore-ownership-pin-e2e.sh` | 21 |
 | `scanner-supply-chain-and-credential-perms-pin-e2e.sh` | 20 |
@@ -569,10 +572,14 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `rpm-ssl-and-acme-pin-e2e.sh` | 7 |
 | `deploy-script-admin-only-pin-e2e.sh` | 6 |
 | `tenant-code-not-root-pin-e2e.sh` | 18 |
-| `el10-postfix-lmdb-smtp-pin-e2e.sh` | 27 |
+| `el10-postfix-lmdb-smtp-pin-e2e.sh` | 33 |
+| `frontend-node-floor-pin-e2e.sh` | 13 |
+| `rust-floor-pin-e2e.sh` | 12 |
 | `el10-selinux-agent-docker-pin-e2e.sh` | 9 |
 | `el10-php-ownership-acl-pin-e2e.sh` | 8 |
-| `waf-availability-and-ui-gating-pin-e2e.sh` | 10 |
+| `waf-availability-and-ui-gating-pin-e2e.sh` | 14 |
+| `waf-rules-upgrade-pin-e2e.sh` | 17 |
+| `sse-unbuffered-pin-e2e.sh` | 4 |
 | `heartbeat-token-pin-e2e.sh` | 6 |
 | `monitor-alert-lifecycle-pin-e2e.sh` | 24 |
 | `incident-origin-pin-e2e.sh` | 6 |
@@ -585,8 +592,29 @@ survivable. One-hundred-eighty-two suites, **5058 assertions**, all green at the
 | `mail-dnsbl-refusal-pin-e2e.sh` | 5 |
 | `el10-powerdns-rpm-pin-e2e.sh` | 8 |
 | `nginx-php-version-hardening-pin-e2e.sh` | 9 |
-| `mail-smtps-webmail-pin-e2e.sh` | 10 |
+| `mail-smtps-webmail-pin-e2e.sh` | 13 |
 | `selinux-pipe-capture-pin-e2e.sh` | 19 |
+| `backup-live-sqlite-and-tar-exit1-pin-e2e.sh` | 14 |
+| `backend-long-ops-timeout-pin-e2e.sh` | 19 |
+| `stack-database-backups-pin-e2e.sh` | 11 |
+| `backup-verifier-drain-pin-e2e.sh` | 7 |
+| `backup-verifier-error-alert-pin-e2e.sh` | 3 |
+| `git-deploy-auto-rollback-pin-e2e.sh` | 4 |
+| `ollama-pull-async-pin-e2e.sh` | 12 |
+| `website-routes-pin-e2e.sh` | 4 |
+| `rpm-auto-updates-detection-pin-e2e.sh` | 8 |
+| `diagnostics-ssh-fail2ban-pin-e2e.sh` | 9 |
+| `powerdns-dnssec-pin-e2e.sh` | 10 |
+| `powerdns-zone-transfers-pin-e2e.sh` | 10 |
+| `nginx-write-fails-closed-pin-e2e.sh` | 14 |
+| `installer-security-fails-closed-pin-e2e.sh` | 11 |
+| `agent-token-ssl-fails-closed-pin-e2e.sh` | 15 |
+| `password-protect-root-pin-e2e.sh` | 11 |
+| `redirect-remove-rollback-pin-e2e.sh` | 4 |
+| `atomic-deploy-no-public-note-pin-e2e.sh` | 5 |
+| `image-tool-install-pin-e2e.sh` | 7 |
+| `geo-ip-lookup-pin-e2e.sh` | 12 |
+| `latest-release-lookup-pin-e2e.sh` | 19 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

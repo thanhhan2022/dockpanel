@@ -1,16 +1,28 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::services::agent::AgentRegistry;
+use crate::services::agent::{AgentError, AgentRegistry, DRILL_TIMEOUT_SECS};
+use crate::services::backup_policy_executor::database_check_body;
 use crate::services::notifications;
 
-/// Run the backup verifier — every 6 hours, picks unverified backups and verifies them.
+/// Backups fetched per query, and how many such batches one tick may drain per type.
+/// A tick used to take a fixed 3 + 3 + 2 newest archives, so a policy that writes more
+/// than that per 6 h grew an unverified backlog without bound (#192). It now drains
+/// every unverified backup of the last 7 days, newest first, capped at
+/// `MAX_BATCHES_PER_TICK * BATCH_SIZE` per type so a first tick after a long outage
+/// cannot run for hours. IDs already tried this tick are excluded: an unreachable
+/// server leaves its row unverified (eligible next tick) and must not be re-fetched
+/// forever inside this one.
+const BATCH_SIZE: i64 = 10;
+const MAX_BATCHES_PER_TICK: usize = 20;
+
+/// Run the backup verifier — every 6 hours, verifies every unverified backup of the last 7 days (bounded per tick).
 ///
 /// Every driving query is fleet-wide, so the verifier gets the REGISTRY: an archive is
 /// read on the host that wrote it. Verifying a member's backup against the panel's disk
 /// finds nothing, marks a good archive `failed`, and — because the driving queries skip
 /// any backup that already has a verification row — never looks at it again.
-pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync::broadcast::Receiver<()>) {
+pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shutdown_rx: tokio::sync::broadcast::Receiver<()>) {
     tracing::info!("Backup verifier started");
 
     // Initial delay: 5 minutes after startup
@@ -27,7 +39,7 @@ pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = tick(&db, &agents).await {
+                if let Err(e) = tick(&db, &agents, &jwt_secret).await {
                     tracing::error!("Backup verifier error: {e}");
                 }
             }
@@ -39,7 +51,7 @@ pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync
     }
 }
 
-async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
+async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(), String> {
     // Find policies that have verify_after_backup enabled
     let policies_exist: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM backup_policies WHERE verify_after_backup = TRUE AND enabled = TRUE"
@@ -55,67 +67,90 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
     // `preview_cleanup` uses, and the reason no migration is needed for `backups`.
     // It is NOT NULL (20260319000000_multi_server.sql:76) and a site never moves
     // hosts: nothing in the codebase issues `UPDATE sites SET server_id`.
-    let site_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT b.id, s.domain, b.filename, s.server_id FROM backups b \
-         JOIN sites s ON s.id = b.site_id \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'site' AND bv.backup_id = b.id \
-         WHERE bv.id IS NULL AND b.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY b.created_at DESC LIMIT 3"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    let mut site_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let site_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+            "SELECT b.id, s.domain, b.filename, s.server_id FROM backups b \
+             JOIN sites s ON s.id = b.site_id \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'site' AND bv.backup_id = b.id \
+             WHERE bv.id IS NULL AND b.created_at > NOW() - INTERVAL '7 days' \
+             AND b.id <> ALL($1) \
+             ORDER BY b.created_at DESC LIMIT $2"
+        )
+        .bind(&site_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if site_backups.is_empty() { break; }
 
-    for (backup_id, domain, filename, server_id) in &site_backups {
-        verify_one(db, agents, *server_id, "site", *backup_id, domain, filename, None, None).await;
+        for (backup_id, domain, filename, server_id) in &site_backups {
+            site_seen.push(*backup_id);
+            verify_one(db, agents, jwt_secret, *server_id, "site", *backup_id, domain, filename).await;
+        }
     }
 
     // Database backups resolve their server through the site that owns the database,
     // not through `database_backups.server_id`: that column is nullable and a policy
-    // with no server writes NULL into it. `sites.server_id` is NOT NULL, so this join
-    // cannot produce an ambiguous host. Same join `create_db_backup` already makes.
-    let db_backups: Vec<(Uuid, String, String, String, Uuid)> = sqlx::query_as(
-        "SELECT db.id, db.db_type, db.db_name, db.filename, s.server_id FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id \
-         JOIN sites s ON s.id = d.site_id \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
-         WHERE bv.id IS NULL AND db.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY db.created_at DESC LIMIT 3"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    // with no server writes NULL into it. `sites.server_id` and `docker_stacks.server_id` are
+    // NOT NULL and a database has exactly one owner (chk_databases_owner), so this
+    // join cannot produce an ambiguous host. Same join `create_db_backup` already makes.
+    let mut db_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let db_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+            "SELECT db.id, db.db_name, db.filename, COALESCE(s.server_id, st.server_id) FROM database_backups db \
+             JOIN databases d ON d.id = db.database_id \
+             LEFT JOIN sites s ON s.id = d.site_id \
+             LEFT JOIN docker_stacks st ON st.id = d.stack_id \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
+             WHERE bv.id IS NULL AND db.created_at > NOW() - INTERVAL '7 days' \
+             AND db.id <> ALL($1) \
+             ORDER BY db.created_at DESC LIMIT $2"
+        )
+        .bind(&db_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if db_backups.is_empty() { break; }
 
-    for (backup_id, db_type, db_name, filename, server_id) in &db_backups {
-        verify_one(db, agents, *server_id, "database", *backup_id, db_name, filename, Some(db_type), None).await;
+        for (backup_id, db_name, filename, server_id) in &db_backups {
+            db_seen.push(*backup_id);
+            verify_one(db, agents, jwt_secret, *server_id, "database", *backup_id, db_name, filename).await;
+        }
     }
 
     // A volume backup has no site to join through, so `vb.server_id` is the only
     // handle — which is why `create_volume_backup` had to stop stamping it from
     // "some online server". Rows written before that fix may still carry a wrong or
     // NULL id; NULL ones are skipped below rather than silently verified here.
-    let vol_backups: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT vb.id, vb.container_name, vb.filename, vb.server_id FROM volume_backups vb \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'volume' AND bv.backup_id = vb.id \
-         WHERE bv.id IS NULL AND vb.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY vb.created_at DESC LIMIT 2"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    let mut vol_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let vol_backups: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT vb.id, vb.container_name, vb.filename, vb.server_id FROM volume_backups vb \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'volume' AND bv.backup_id = vb.id \
+             WHERE bv.id IS NULL AND vb.created_at > NOW() - INTERVAL '7 days' \
+             AND vb.id <> ALL($1) \
+             ORDER BY vb.created_at DESC LIMIT $2"
+        )
+        .bind(&vol_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if vol_backups.is_empty() { break; }
 
-    for (backup_id, container_name, filename, server_id) in &vol_backups {
-        let Some(sid) = server_id else {
-            // Deliberately NOT `for_server_or_local`. An unscoped volume backup is a
-            // row we cannot place, and defaulting it to this host is exactly the
-            // wrong-host read being removed. Leaving it unverified keeps it eligible.
-            tracing::warn!(
-                "Volume backup {backup_id} ({filename}) has no server_id — leaving it \
-                 unverified rather than reading this host's disk for it."
-            );
-            continue;
-        };
-        verify_one(db, agents, *sid, "volume", *backup_id, container_name, filename, None, Some(container_name.as_str())).await;
+        for (backup_id, container_name, filename, server_id) in &vol_backups {
+            vol_seen.push(*backup_id);
+            let Some(sid) = server_id else {
+                // Deliberately NOT `for_server_or_local`. An unscoped volume backup is a
+                // row we cannot place, and defaulting it to this host is exactly the
+                // wrong-host read being removed. Leaving it unverified keeps it eligible.
+                tracing::warn!(
+                    "Volume backup {backup_id} ({filename}) has no server_id — leaving it \
+                     unverified rather than reading this host's disk for it."
+                );
+                continue;
+            };
+            verify_one(db, agents, jwt_secret, *sid, "volume", *backup_id, container_name, filename).await;
+        }
     }
 
     // "considered", not "verified": a row whose server is unreachable is skipped
     // above, and the old wording printed the same line whether every backup passed
     // or every one errored.
-    let total = site_backups.len() + db_backups.len() + vol_backups.len();
+    let total = site_seen.len() + db_seen.len() + vol_seen.len();
     if total > 0 {
         tracing::info!("Backup verifier: considered {total} backups");
     }
@@ -123,16 +158,28 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
     Ok(())
 }
 
+async fn notify_verification_failed(db: &PgPool, name: &str, message: &str) {
+    if let Ok(Some((user_id,))) = sqlx::query_as::<_, (Uuid,)>(
+        "SELECT id FROM users WHERE role = 'admin' LIMIT 1"
+    ).fetch_optional(db).await {
+        notifications::fire_alert(
+            db, user_id, None, None,
+            "backup_verification_failed", "", "warning",
+            &format!("Backup verification failed: {name}"),
+            message,
+        ).await;
+    }
+}
+
 async fn verify_one(
     db: &PgPool,
     agents: &AgentRegistry,
+    jwt_secret: &str,
     server_id: Uuid,
     backup_type: &str,
     backup_id: Uuid,
     name: &str,
     filename: &str,
-    db_type: Option<&str>,
-    container_name: Option<&str>,
 ) {
     // Resolve BEFORE inserting the record. A verification row is written 'running'
     // and the driving queries skip any backup that already has one, so a row created
@@ -167,22 +214,17 @@ async fn verify_one(
     let result = match backup_type {
         "site" => {
             let body = serde_json::json!({ "domain": name, "filename": filename });
-            agent.post("/backups/verify/site", Some(body)).await
+            agent.post_long("/backups/verify/site", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await
         }
-        "database" => {
-            let body = serde_json::json!({
-                "db_type": db_type.unwrap_or("postgres"),
-                "db_name": name,
-                "filename": filename,
-            });
-            agent.post("/backups/verify/database", Some(body)).await
-        }
+        "database" => match database_check_body(db, jwt_secret, backup_id).await {
+            Ok(body) => {
+                agent.post_long("/backups/verify/database", Some(body), DRILL_TIMEOUT_SECS).await
+            }
+            Err(e) => Err(AgentError::Request(e)),
+        },
         "volume" => {
-            let body = serde_json::json!({
-                "container_name": container_name.unwrap_or(name),
-                "filename": filename,
-            });
-            agent.post("/backups/verify/volume", Some(body)).await
+            let body = serde_json::json!({ "container_name": name, "filename": filename });
+            agent.post_long("/backups/verify/volume", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await
         }
         _ => return,
     };
@@ -208,17 +250,10 @@ async fn verify_one(
             .execute(db).await;
 
             if !passed {
-                // Fire alert for failed verification
-                if let Ok(Some((user_id,))) = sqlx::query_as::<_, (Uuid,)>(
-                    "SELECT id FROM users WHERE role = 'admin' LIMIT 1"
-                ).fetch_optional(db).await {
-                    notifications::fire_alert(
-                        db, user_id, None, None,
-                        "backup_verification_failed", "", "warning",
-                        &format!("Backup verification failed: {name}"),
-                        &format!("The {backup_type} backup '{filename}' for {name} failed verification ({checks_passed}/{checks_run} checks passed)."),
-                    ).await;
-                }
+                notify_verification_failed(
+                    db, name,
+                    &format!("The {backup_type} backup '{filename}' for {name} failed verification ({checks_passed}/{checks_run} checks passed)."),
+                ).await;
             }
 
             tracing::info!("Verification {status}: {backup_type} backup {filename} for {name}");
@@ -230,6 +265,12 @@ async fn verify_one(
             ).bind(verif_id).bind(&err_msg).execute(db).await;
 
             tracing::error!("Verification failed for {backup_type} {filename}: {err_msg}");
+            // An errored run (agent timeout, restore refused) is recorded 'failed' and the
+            // backup is never re-picked, so it needs the same alert as a failed check.
+            notify_verification_failed(
+                db, name,
+                &format!("The {backup_type} backup '{filename}' for {name} could not be verified: {err_msg}"),
+            ).await;
         }
     }
 }

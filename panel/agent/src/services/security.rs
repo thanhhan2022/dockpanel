@@ -222,72 +222,59 @@ pub async fn get_firewall_status() -> Result<FirewallStatus, String> {
         .map(|l| l.trim_start_matches("Default:").trim().to_string())
         .unwrap_or_default();
 
-    // Parse rules — they appear after the "---" separator line
-    let mut rules = Vec::new();
-    let mut in_rules = false;
-    let mut rule_num: usize = 0;
-
-    for line in stdout.lines() {
-        if line.starts_with("--") {
-            in_rules = true;
-            continue;
-        }
-        if !in_rules {
-            continue;
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Skip "(v6)" duplicate lines — IPv6 rules
-        if trimmed.contains("(v6)") {
-            continue;
-        }
-
-        rule_num += 1;
-
-        // Typical line formats:
-        //   22/tcp                     ALLOW IN    Anywhere
-        //   80/tcp                     ALLOW IN    192.168.1.0/24
-        //   443                        DENY IN     Anywhere
-        // Split on whitespace and parse
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let to = parts[0].to_string();
-            // Action is typically "ALLOW" or "DENY", possibly followed by "IN"/"OUT"
-            let action = if parts.len() >= 3 && (parts[2] == "IN" || parts[2] == "OUT") {
-                format!("{} {}", parts[1], parts[2])
-            } else {
-                parts[1].to_string()
-            };
-            // From is the last part(s)
-            let from_idx = if parts.len() >= 3 && (parts[2] == "IN" || parts[2] == "OUT") {
-                3
-            } else {
-                2
-            };
-            let from = if from_idx < parts.len() {
-                parts[from_idx..].join(" ")
-            } else {
-                "Anywhere".to_string()
-            };
-
-            rules.push(FirewallRule {
-                number: rule_num,
-                to,
-                action,
-                from,
-            });
-        }
-    }
+    let rules = parse_ufw_rules(&stdout);
 
     Ok(FirewallStatus {
         active,
         default_policy,
         rules,
     })
+}
+
+/// The rules listed by `ufw status verbose`, numbered as `ufw delete <n>` counts
+/// them. That count includes the IPv6 rows, so none may be skipped: a rule with an
+/// IPv6 source is listed after the `(v6)` twins of the "Anywhere" rules, and
+/// skipping those handed it the number of one of them.
+fn parse_ufw_rules(stdout: &str) -> Vec<FirewallRule> {
+    let mut rules = Vec::new();
+
+    // Rules appear after the "---" separator line.
+    for line in stdout.lines().skip_while(|l| !l.starts_with("--")).skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let number = rules.len() + 1;
+
+        //   22/tcp                     ALLOW IN    Anywhere
+        //   80/tcp (v6)                DENY IN     Anywhere (v6)
+        //   Nginx Full                 ALLOW IN    192.168.1.0/24
+        let at = parts
+            .iter()
+            .position(|p| matches!(*p, "ALLOW" | "DENY" | "REJECT" | "LIMIT"));
+        let (to, action, from) = match at {
+            Some(at) => {
+                // The IPv6 marker stays on `from` only, so `to` reads the same for
+                // both halves of a rule and removing a port finds the two.
+                let to: Vec<&str> = parts[..at].iter().copied().filter(|p| *p != "(v6)").collect();
+                let direction = parts
+                    .get(at + 1)
+                    .filter(|p| matches!(**p, "IN" | "OUT" | "FWD"));
+                let action = match direction {
+                    Some(d) => format!("{} {d}", parts[at]),
+                    None => parts[at].to_string(),
+                };
+                let from = parts[at + 1 + usize::from(direction.is_some())..].join(" ");
+                (to.join(" "), action, from)
+            }
+            // A line in a shape not known here still holds its number.
+            None => (parts.join(" "), String::new(), String::new()),
+        };
+
+        rules.push(FirewallRule { number, to, action, from });
+    }
+
+    rules
 }
 
 /// Add a firewall rule via `ufw`.
@@ -470,17 +457,7 @@ pub async fn get_fail2ban_status() -> Result<Fail2banStatus, String> {
         .map_err(|e| format!("Failed to query jail {name}: {e}"))?;
 
         let jail_stdout = String::from_utf8_lossy(&jail_output.stdout);
-
-        // Parse "Currently banned:" line
-        let banned_count = jail_stdout
-            .lines()
-            .find(|l| l.contains("Currently banned:"))
-            .and_then(|l| {
-                l.split("Currently banned:")
-                    .nth(1)
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-            })
-            .unwrap_or(0);
+        let banned_count = parse_fail2ban_jail_banned(&jail_stdout).unwrap_or(0);
 
         jails.push(JailInfo {
             name: name.clone(),
@@ -492,6 +469,49 @@ pub async fn get_fail2ban_status() -> Result<Fail2banStatus, String> {
         running: true,
         jails,
     })
+}
+
+/// Parse the `Currently banned:` count from `fail2ban-client status <jail>`
+/// output, returning `None` unless the output confirms a valid jail status.
+pub(crate) fn parse_fail2ban_jail_banned(stdout: &str) -> Option<u32> {
+    if !stdout.lines().any(|l| l.contains("Status for the jail:")) {
+        return None;
+    }
+    stdout
+        .lines()
+        .find(|l| l.contains("Currently banned:"))
+        .and_then(|l| {
+            l.split("Currently banned:")
+                .nth(1)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+}
+
+/// Query a single fail2ban jail and return its currently-banned count when the
+/// daemon is running and that specific jail is active.
+///
+/// Returns `None` on any error, timeout, missing binary, stopped daemon, or
+/// disabled jail so callers fail safe and never assume protection on error.
+pub async fn fail2ban_jail_banned_count(jail: &str) -> Option<u32> {
+    if jail.is_empty()
+        || !jail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+
+    let mut cmd = safe_command("fail2ban-client");
+    cmd.args(["status", jail]);
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_fail2ban_jail_banned(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Expand one `Include` argument (a single path, or a glob with one `*`) to
@@ -887,81 +907,80 @@ pub async fn fail2ban_banned_ips(jail: &str) -> Result<Vec<String>, String> {
     Ok(ips)
 }
 
-/// Parse recent SSH login attempts from /var/log/auth.log.
+/// Recent SSH login attempts, newest first.
 pub async fn get_login_audit() -> Result<Vec<LoginEntry>, String> {
-    // RHEL-family boxes (a first-class `setup.sh` target) log the same
-    // sshd events to `/var/log/secure`, not `/var/log/auth.log` — reading
-    // only the latter and swallowing the read error into an empty Vec
-    // (the old behavior) made a RHEL host indistinguishable from a
-    // genuinely quiet one: both reported HTTP 200 with zero entries. A
-    // missing file is now a real error, so the backend's fleet wrapper
-    // (routes/security.rs, which already distinguishes `reached: false`
-    // from `reached: true, entries: 0`) reports it correctly.
-    let path = crate::services::logs::resolve_auth_log_path();
-    let content = tokio::fs::read_to_string(path).await
-        .map_err(|e| format!("Failed to read {path}: {e}"))?;
+    // A log that cannot be read is a real error, so the backend's fleet wrapper
+    // (routes/security.rs, which distinguishes `reached: false` from
+    // `reached: true, entries: 0`) reports it instead of showing a quiet host.
+    let content = crate::services::logs::ssh_source()
+        .await
+        .tail(500)
+        .await
+        .map_err(|e| format!("Failed to read the SSH log: {e}"))?;
 
+    Ok(parse_login_lines(&content))
+}
+
+/// Pick the login attempts out of syslog or journal lines such as:
+/// `Mar 18 12:34:56 host sshd[1234]: Accepted publickey for user from 1.2.3.4 port 5678`
+/// `2026-03-18T12:34:56+00:00 host sshd-session[1234]: Failed password for invalid user admin from 1.2.3.4 port 5678`
+///
+/// The user name is chosen by whoever is knocking, so nothing is matched
+/// anywhere in the line: the outcome is how the message starts, and the address
+/// is after the LAST ` from `.
+fn parse_login_lines(content: &str) -> Vec<LoginEntry> {
     let mut entries = Vec::new();
 
-    // Parse lines like:
-    // Mar 18 12:34:56 host sshd[1234]: Accepted publickey for user from 1.2.3.4 port 5678
-    // Mar 18 12:34:56 host sshd[1234]: Failed password for user from 1.2.3.4 port 5678
-    // Mar 18 12:34:56 host sshd[1234]: Failed password for invalid user admin from 1.2.3.4 port 5678
-    for line in content.lines().rev().take(500) {
-        if !line.contains("sshd[") {
+    for line in content.lines().rev() {
+        let (time, rest) = crate::services::logs::split_timestamp(line);
+        // `<host> <tag>[<pid>]: <message>`
+        let Some((head, mut message)) = rest.split_once(": ") else {
+            continue;
+        };
+        let tag = head.split_whitespace().nth(1).unwrap_or("");
+        if !["sshd[", "sshd-session[", "sshd-auth["].iter().any(|p| tag.starts_with(p)) {
             continue;
         }
+        // rsyslog folds repeats into `message repeated 3 times: [ <message>]`
+        if let Some(folded) = message.strip_prefix("message repeated ") {
+            let Some((_, inner)) = folded.split_once("[ ") else {
+                continue;
+            };
+            message = inner.trim_end_matches(']');
+        }
 
-        let success = line.contains("Accepted");
-        let failed = line.contains("Failed password") || line.contains("Failed publickey");
-
+        let success = message.starts_with("Accepted ");
+        let failed =
+            message.starts_with("Failed password") || message.starts_with("Failed publickey");
         if !success && !failed {
             continue;
         }
 
-        // Extract IP
-        let ip = line
-            .split(" from ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Extract user
-        let user = if line.contains("invalid user") {
-            line.split("invalid user ")
-                .nth(1)
-                .and_then(|s| s.split(" from").next())
-                .unwrap_or("unknown")
-                .to_string()
-        } else {
-            line.split(" for ")
-                .nth(1)
-                .and_then(|s| s.split(" from").next())
-                .unwrap_or("unknown")
-                .to_string()
+        let Some((before, after)) = message.rsplit_once(" from ") else {
+            continue;
         };
-
-        // Extract timestamp (first 15 chars: "Mar 18 12:34:56")
-        let time = if line.len() >= 15 {
-            &line[..15]
-        } else {
-            "unknown"
-        };
-
-        // Extract method
-        let method = if line.contains("publickey") {
+        let ip = after.split_whitespace().next().unwrap_or("unknown");
+        let (how, who) = before.split_once(" for ").unwrap_or((before, "unknown"));
+        let user = who.strip_prefix("invalid user ").unwrap_or(who);
+        let method = if how.contains("publickey") {
             "publickey"
-        } else if line.contains("password") {
+        } else if how.contains("password") {
             "password"
         } else {
             "unknown"
         };
 
+        // The browser reads an ISO stamp; `+0200` is not one every engine takes.
+        let time = match crate::services::logs::parse_iso_timestamp(time) {
+            Some(stamp) => stamp.to_rfc3339(),
+            None if time.is_empty() => "unknown".to_string(),
+            None => time.to_string(),
+        };
+
         entries.push(LoginEntry {
-            time: time.to_string(),
-            user,
-            ip,
+            time,
+            user: user.to_string(),
+            ip: ip.to_string(),
             method: method.to_string(),
             success,
         });
@@ -971,7 +990,7 @@ pub async fn get_login_audit() -> Result<Vec<LoginEntry>, String> {
         }
     }
 
-    Ok(entries)
+    entries
 }
 
 /// Create a Fail2Ban jail for the DockPanel panel login endpoint.
@@ -1236,5 +1255,114 @@ mod tests {
     fn rich_rule_spec_picks_ipv6_family_from_a_colon_address() {
         let spec = crate::services::firewall::rich_rule_spec("443", "tcp", "deny", Some("fd00::1"));
         assert!(spec.contains(r#"family="ipv6""#), "got: {spec}");
+    }
+
+    // ── login audit parser ─────────────────────────────────────────
+
+    #[test]
+    fn login_audit_reads_openssh_98_session_lines() {
+        let log = "2026-12-16T16:00:00+02:00 host sshd-session[1]: Accepted publickey for root from 198.51.100.1 port 1 ssh2: ED25519 SHA256:x\n\
+Mar 18 12:34:56 host sshd[2]: Failed password for invalid user admin from 198.51.100.2 port 2 ssh2\n\
+2026-12-16T16:01:00+0200 host sshd-session[3]: Disconnected from user root 198.51.100.1 port 1\n\
+2026-12-16T16:02:00+0200 host sshd-session[4]: Failed publickey for root from 198.51.100.4 port 4 ssh2\n";
+        let mut got = parse_login_lines(log);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.remove(0).time, "2026-12-16T16:02:00+02:00");
+        assert_eq!((got[0].user.as_str(), got[0].ip.as_str(), got[0].success), ("admin", "198.51.100.2", false));
+        assert_eq!(got[0].time, "Mar 18 12:34:56");
+        assert_eq!((got[1].user.as_str(), got[1].method.as_str(), got[1].success), ("root", "publickey", true));
+        assert_eq!(got[1].time, "2026-12-16T16:00:00+02:00");
+    }
+
+    #[test]
+    fn login_audit_is_not_fooled_by_the_attempted_user_name() {
+        let log = "Mar 18 12:00:00 host sshd-session[1]: Failed password for invalid user Accepted from 203.0.113.9 from 198.51.100.2 port 2 ssh2\n\
+Mar 18 12:00:01 host sudo[5]: bob : COMMAND=/bin/echo sshd[1]: Accepted password for root from 203.0.113.9\n\
+Mar 18 12:00:02 host sshd[2]: message repeated 2 times: [ Failed password for root from 198.51.100.3 port 3 ssh2]\n";
+        let got = parse_login_lines(log);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|e| !e.success));
+        assert_eq!((got[0].user.as_str(), got[0].ip.as_str()), ("root", "198.51.100.3"));
+        assert_eq!(got[1].ip, "198.51.100.2");
+    }
+
+    // ── fail2ban jail status parser ──────────────────────────────────────
+
+    #[test]
+    fn parse_fail2ban_jail_banned_handles_active_and_error_output() {
+        let active = "Status for the jail: sshd\n\
+|- Filter\n\
+|  |- Currently failed:\t2\n\
+|  `- Total failed:\t6\n\
+`- Actions\n\
+   |- Currently banned:\t3\n\
+   `- Banned IP list:\t198.51.100.1 198.51.100.2 198.51.100.3\n";
+        assert_eq!(parse_fail2ban_jail_banned(active), Some(3));
+
+        let zero = "Status for the jail: sshd\n`- Actions\n   |- Currently banned:\t0\n";
+        assert_eq!(parse_fail2ban_jail_banned(zero), Some(0));
+
+        assert_eq!(
+            parse_fail2ban_jail_banned("ERROR   NOK: ('sshd',)\nSorry but the jail 'sshd' does not exist\n"),
+            None
+        );
+        assert_eq!(parse_fail2ban_jail_banned("Currently banned:\t1\n"), None);
+        assert_eq!(parse_fail2ban_jail_banned(""), None);
+    }
+
+    // ── ufw rule list ────────────────────────────────────────────────────
+
+    /// The layout `ufw status verbose` prints: all IPv4 rows, then all IPv6 rows.
+    const UFW_STATUS: &str = "Status: active\n\
+Logging: on (low)\n\
+Default: deny (incoming), allow (outgoing), deny (routed)\n\
+New profiles: skip\n\
+\n\
+To                         Action      From\n\
+--                         ------      ----\n\
+22/tcp                     ALLOW IN    Anywhere                  \n\
+5000/tcp                   DENY IN     Anywhere                  \n\
+22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\
+5000/tcp (v6)              DENY IN     Anywhere (v6)             \n\
+8080/tcp                   DENY IN     2001:db8::1               \n";
+
+    #[test]
+    fn ufw_rules_keep_the_number_ufw_deletes_them_by() {
+        let rules = parse_ufw_rules(UFW_STATUS);
+        let row = |n: usize| {
+            let r = &rules[n - 1];
+            assert_eq!(r.number, n);
+            (r.to.as_str(), r.action.as_str(), r.from.as_str())
+        };
+        assert_eq!(rules.len(), 5);
+        assert_eq!(row(3), ("22/tcp", "ALLOW IN", "Anywhere (v6)"));
+        assert_eq!(row(4), ("5000/tcp", "DENY IN", "Anywhere (v6)"));
+        // Numbered 3 while the (v6) rows were skipped: deleting it removed SSH.
+        assert_eq!(row(5), ("8080/tcp", "DENY IN", "2001:db8::1"));
+    }
+
+    #[test]
+    fn ufw_rules_read_named_targets_and_unfamiliar_lines() {
+        let rules = parse_ufw_rules(
+            "--                         ------      ----\n\
+Nginx Full (v6)            ALLOW IN    Anywhere (v6)\n\
+80/tcp on eth0             LIMIT       10.0.0.0/8\n\
+something else\n\
+443/tcp                    REJECT OUT  Anywhere\n",
+        );
+        let got: Vec<_> = rules
+            .iter()
+            .map(|r| (r.number, r.to.as_str(), r.action.as_str(), r.from.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "Nginx Full", "ALLOW IN", "Anywhere (v6)"),
+                (2, "80/tcp on eth0", "LIMIT", "10.0.0.0/8"),
+                (3, "something else", "", ""),
+                (4, "443/tcp", "REJECT OUT", "Anywhere"),
+            ]
+        );
+        assert!(parse_ufw_rules("Status: inactive\n").is_empty());
     }
 }

@@ -40,6 +40,7 @@ pub fn router() -> Router<AppState> {
         .route("/services/uninstall/composer", post(uninstall_composer))
         .route("/services/install/waf", post(install_waf))
         .route("/services/uninstall/waf", post(uninstall_waf))
+        .route("/services/upgrade/waf-rules", post(upgrade_waf_rules))
         .route("/services/install/cloudflared", post(install_cloudflared))
         .route("/services/uninstall/cloudflared", post(uninstall_cloudflared))
         .route("/services/cloudflared/configure", post(configure_cloudflared))
@@ -168,6 +169,9 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
             "available": waf_available,
             "availability": waf_availability_label,
             "unavailable_reason": waf_unavailable_reason,
+            // The rule set against the one this release carries. Only meaningful
+            // once the WAF is installed.
+            "crs": if waf_installed { Some(crate::services::waf_rules::status()) } else { None },
         },
         "cloudflared": { "installed": cloudflared_installed, "running": cloudflared_running },
         "sshpass": { "installed": sshpass_installed },
@@ -346,8 +350,14 @@ async fn install_certbot() -> Result<Json<serde_json::Value>, ApiErr> {
         // Create systemd timer for auto-renewal
         let timer_unit = "[Unit]\nDescription=Certbot renewal timer\n\n[Timer]\nOnCalendar=*-*-* 00,12:00:00\nRandomizedDelaySec=3600\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
         let service_unit = "[Unit]\nDescription=Certbot renewal\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/certbot renew --quiet --deploy-hook \"systemctl reload nginx\"\n";
-        std::fs::write("/etc/systemd/system/certbot.timer", timer_unit).ok();
-        std::fs::write("/etc/systemd/system/certbot.service", service_unit).ok();
+        for (path, unit) in [
+            ("/etc/systemd/system/certbot.timer", timer_unit),
+            ("/etc/systemd/system/certbot.service", service_unit),
+        ] {
+            std::fs::write(path, unit).map_err(|e| {
+                err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Certbot installed but the renewal unit {path} could not be written: {e}"))
+            })?;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["daemon-reload"]).output()).await;
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["enable", "certbot.timer"]).output()).await;
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["start", "certbot.timer"]).output()).await;
@@ -448,7 +458,9 @@ enabled = true
 enabled = true
 "#;
 
-    let _ = tokio::fs::write("/etc/fail2ban/jail.local", jail_config).await;
+    tokio::fs::write("/etc/fail2ban/jail.local", jail_config)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Fail2Ban installed but its jail config could not be written: {e}")))?;
 
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", "fail2ban"]).output()).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["restart", "fail2ban"]).output()).await;
@@ -1569,33 +1581,11 @@ async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
         std::fs::create_dir_all(dir).ok();
     }
 
-    // 3. Download OWASP CRS v4
-    let crs_dir = "/etc/modsecurity/crs";
-    if !std::path::Path::new(&format!("{crs_dir}/crs-setup.conf")).exists() {
-        let dl = tokio::time::timeout(
-            Duration::from_secs(120),
-            safe_command_unsandboxed("sh", &[])
-                .args(["-c", &format!(
-                    "cd /tmp && \
-                     curl -sL https://github.com/coreruleset/coreruleset/archive/refs/tags/v4.25.0.tar.gz -o crs.tar.gz && \
-                     tar xzf crs.tar.gz && \
-                     rm -rf {crs_dir} && \
-                     mv coreruleset-4.25.0 {crs_dir} && \
-                     cp {crs_dir}/crs-setup.conf.example {crs_dir}/crs-setup.conf && \
-                     rm -f crs.tar.gz"
-                )])
-                .output()
-        ).await;
-
-        match dl {
-            Ok(Ok(o)) if o.status.success() => {
-                tracing::info!("OWASP CRS v4.25.0 downloaded");
-            }
-            _ => {
-                tracing::warn!("OWASP CRS download failed — WAF will work without rules");
-            }
-        }
-    }
+    // 3. Install the OWASP CRS. A failure here fails the install: "WAF
+    // installed" with no rules protects nothing.
+    crate::services::waf_rules::ensure()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     // 4. Write base ModSecurity config
     let modsec_conf = r#"# ModSecurity base config (managed by DockPanel)
@@ -1695,7 +1685,16 @@ SecStatusEngine Off
     }
 
     tracing::info!("WAF installed (ModSecurity3 + OWASP CRS)");
-    Ok(ok("WAF installed: ModSecurity3 with OWASP Core Rule Set v4.25.0"))
+    Ok(ok("WAF installed: ModSecurity3 with the OWASP Core Rule Set"))
+}
+
+/// Replace the installed OWASP rule set with the one this release carries. The swap,
+/// the nginx check and the rollback are `waf_rules::upgrade`'s; this is its door.
+async fn upgrade_waf_rules() -> Result<Json<serde_json::Value>, ApiErr> {
+    crate::services::waf_rules::upgrade()
+        .await
+        .map(|msg| ok(&msg))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))
 }
 
 async fn uninstall_waf() -> Result<Json<serde_json::Value>, ApiErr> {
@@ -1853,7 +1852,8 @@ async fn configure_cloudflared(
     // Harden perms even if the file already existed with a looser mode.
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(token_env_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(token_env_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Restrict token file: {e}")))?;
     }
 
     // Write systemd service. The token is supplied via the 0600 EnvironmentFile

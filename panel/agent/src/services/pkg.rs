@@ -149,6 +149,9 @@ fn rpm_name(debian: &str) -> &str {
         "dovecot-imapd" | "dovecot-pop3d" | "dovecot-lmtpd" => "dovecot",
         // Debian's periodic-upgrade package; dnf's equivalent timer service.
         "unattended-upgrades" => "dnf-automatic",
+        // The WebP / AVIF encoders (`cwebp`, `avifenc`) used by image optimisation.
+        "webp" => "libwebp-tools",
+        "libavif-bin" => "libavif-tools",
         // The nginx ModSecurity connector, not the bare library. Debian splits
         // the library from the nginx module and needs both; the RHEL family
         // ships one package that pulls the library in as a dependency, so all
@@ -294,6 +297,26 @@ pub async fn installed_php_version() -> Option<String> {
     let major = parts.next()?;
     let minor = parts.next()?;
     (!major.is_empty() && !minor.is_empty()).then(|| format!("{major}.{minor}"))
+}
+
+/// The version a PHP site runs on when its caller names none.
+///
+/// Such a site is served by the family's default socket, and without a version
+/// no pool of its own is written, so it kept running as the shared web user even
+/// with an account of its own (a migration import used to store no version).
+pub async fn default_php_version() -> Option<String> {
+    match installed_php_version().await {
+        Some(version) => Some(version),
+        // apt: `php-fpm.sock` is the update-alternatives link to one version's.
+        None => version_behind(std::path::Path::new("/run/php/php-fpm.sock")),
+    }
+}
+
+/// `8.4` from a link that ends at `php8.4-fpm.sock`.
+fn version_behind(link: &std::path::Path) -> Option<String> {
+    let real = std::fs::canonicalize(link).ok()?;
+    let version = real.file_name()?.to_str()?.strip_prefix("php")?.strip_suffix("-fpm.sock")?;
+    remi_php_prefix(version).map(|_| version.to_string())
 }
 
 /// Convert a `major.minor` PHP version (`"8.4"`) into its Remi SCL package
@@ -633,10 +656,15 @@ pub async fn available_rpm_php_version() -> Option<String> {
 pub async fn is_installed(package: &str) -> bool {
     match manager().await {
         PkgMgr::Dpkg => {
-            // `dpkg -s` exits non-zero for a package that was removed but not
-            // purged; `-l` prints a line for it with a `rc` state. Requiring
-            // `ii` is what distinguishes installed from residual-config.
-            run_ok("dpkg", &["-l", package], |out| out.contains("ii")).await
+            // Ask for the package's STATE, not the `dpkg -l` flags: those pair
+            // it with the selection, so a held package reads `hi`, not `ii`
+            // (GH #206). A removed-but-not-purged one is `config-files`.
+            run_ok(
+                "dpkg-query",
+                &["-W", "-f=${db:Status-Status}\\n", package],
+                dpkg_says_installed,
+            )
+            .await
         }
         PkgMgr::Rpm => {
             if package == "redis-server" {
@@ -648,6 +676,11 @@ pub async fn is_installed(package: &str) -> bool {
         }
         PkgMgr::Unknown => false,
     }
+}
+
+/// One line per matching package (several on multiarch).
+fn dpkg_says_installed(states: &str) -> bool {
+    states.lines().any(|state| state == "installed")
 }
 
 /// The systemd unit name for a service the Debian-side code names.
@@ -1488,6 +1521,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_is_the_package_state_alone() {
+        assert!(dpkg_says_installed("installed\n"));
+        assert!(dpkg_says_installed("not-installed\ninstalled\n"));
+        assert!(!dpkg_says_installed("config-files\n"));
+        assert!(!dpkg_says_installed("half-installed\n"));
+        assert!(!dpkg_says_installed(""));
+    }
+
+    #[test]
     fn maps_the_names_that_actually_differ() {
         assert_eq!(rpm_name("pdns-server"), "pdns");
         assert_eq!(rpm_name("redis-server"), "redis");
@@ -1495,6 +1537,8 @@ mod tests {
         assert_eq!(rpm_name("dovecot-lmtpd"), "dovecot");
         assert_eq!(rpm_name("unattended-upgrades"), "dnf-automatic");
         assert_eq!(rpm_name("libmodsecurity3t64"), "nginx-mod-modsecurity");
+        assert_eq!(rpm_name("webp"), "libwebp-tools");
+        assert_eq!(rpm_name("libavif-bin"), "libavif-tools");
     }
 
     #[test]
@@ -1897,5 +1941,24 @@ enabled=1
         );
         assert_eq!(parse_major_minor_versions(""), None);
         assert_eq!(parse_major_minor_versions("Error: no match\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod default_php_tests {
+    use super::version_behind;
+
+    #[test]
+    fn the_default_socket_link_names_its_version() {
+        let dir = std::env::temp_dir().join(format!("dp-php-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("php8.4-fpm.sock"), "").unwrap();
+        std::fs::write(dir.join("www.sock"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("php8.4-fpm.sock"), dir.join("alternative")).unwrap();
+        std::os::unix::fs::symlink(dir.join("alternative"), dir.join("php-fpm.sock")).unwrap();
+        assert_eq!(version_behind(&dir.join("php-fpm.sock")).as_deref(), Some("8.4"));
+        assert_eq!(version_behind(&dir.join("www.sock")), None);
+        assert_eq!(version_behind(&dir.join("missing.sock")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

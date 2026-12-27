@@ -323,7 +323,8 @@ pub async fn create(
         agent_body["app_command"] = serde_json::json!(cmd);
     }
 
-    let agent_path = format!("/nginx/sites/{}", staging_domain);
+    // new_site: the agent drops whatever an earlier site of this name left on disk.
+    let agent_path = format!("/nginx/sites/{}?new_site=true", staging_domain);
     if let Err(e) = agent.put(&agent_path, agent_body).await {
         tracing::error!("Agent error creating staging site {staging_domain}: {e}");
         sqlx::query("UPDATE sites SET status = 'error', updated_at = NOW() WHERE id = $1")
@@ -368,6 +369,10 @@ pub async fn create(
         .fetch_one(&state.db)
         .await
         .map_err(|e| internal_error("create staging", e))?;
+
+    // After the clone, so the account is handed the files too (GH #246).
+    let updated =
+        crate::routes::sites::own_account_for_new_site(&state, &agent, updated).await;
 
     tracing::info!(
         "Staging created: {} → {} ({})",
@@ -594,6 +599,9 @@ pub async fn destroy(
     // record of what should have been deleted disappears along with the wrong directory.
     let agent =
         crate::helpers::agent_for_site_server(&state, staging.server_id, &staging.domain).await?;
+
+    // Its own account goes first, as for any site.
+    crate::routes::sites::remove_site_account(&state, &agent, &staging).await;
 
     // Remove nginx config
     let agent_path = format!("/nginx/sites/{}", staging.domain);

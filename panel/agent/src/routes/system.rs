@@ -60,14 +60,21 @@ async fn system_info(State(state): State<AppState>) -> Json<SystemInfo> {
     let mem_used = sys.used_memory();
 
     // Disk info for root partition
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let (disk_total, disk_used) = disks
-        .iter()
-        .find(|d| d.mount_point() == std::path::Path::new("/"))
-        .map(|d| (d.total_space(), d.total_space() - d.available_space()))
+    let (disk_total, disk_used) = sysinfo::Disks::new_with_refreshed_list()
+        .ok()
+        .and_then(|disks| {
+            disks
+                .iter()
+                .find(|d| d.mount_point() == std::path::Path::new("/"))
+                .map(|d| (d.total_space(), d.total_space() - d.available_space()))
+        })
         .unwrap_or((0, 0));
 
-    let load_avg = System::load_average();
+    let load_avg = System::load_average().unwrap_or(sysinfo::LoadAvg {
+        one: 0.0,
+        five: 0.0,
+        fifteen: 0.0,
+    });
 
     // CPU model from first core
     let cpu_model = sys
@@ -77,18 +84,19 @@ async fn system_info(State(state): State<AppState>) -> Json<SystemInfo> {
         .unwrap_or_default();
 
     // CPU temperature — find the highest package/core/tctl reading
-    let components = Components::new_with_refreshed_list();
-    let cpu_temp = components
-        .iter()
-        .filter(|c| {
-            let label = c.label().to_lowercase();
-            label.contains("core")
-                || label.contains("cpu")
-                || label.contains("package")
-                || label.contains("tctl")
-        })
-        .filter_map(|c| c.temperature())
-        .reduce(|a, b| a.max(b));
+    let cpu_temp = Components::new_with_refreshed_list().ok().and_then(|components| {
+        components
+            .iter()
+            .filter(|c| {
+                let label = c.label().to_lowercase();
+                label.contains("core")
+                    || label.contains("cpu")
+                    || label.contains("package")
+                    || label.contains("tctl")
+            })
+            .filter_map(|c| c.temperature())
+            .reduce(|a, b| a.max(b))
+    });
 
     // Swap memory
     let swap_total = sys.total_swap();
@@ -103,7 +111,7 @@ async fn system_info(State(state): State<AppState>) -> Json<SystemInfo> {
         hostname: System::host_name().unwrap_or_default(),
         os: System::long_os_version().unwrap_or_default(),
         kernel: System::kernel_version().unwrap_or_default(),
-        uptime_secs: System::uptime(),
+        uptime_secs: System::uptime().unwrap_or_default(),
         cpu_count: sys.cpus().len(),
         cpu_usage,
         cpu_model,
@@ -132,11 +140,20 @@ async fn system_info(State(state): State<AppState>) -> Json<SystemInfo> {
 }
 
 async fn processes() -> Json<Vec<ProcessInfo>> {
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let Ok(mut sys) = System::new() else {
+        return Json(Vec::new());
+    };
+    // sysinfo 0.40 lists every thread as its own entry unless tasks are off
+    // (ProcessRefreshKind::default() has tasks on): a top-20 by CPU then repeats one process
+    // under its thread names (tokio-rt-worker, jemalloc_bg_thd) with the whole process's memory.
+    let kind = sysinfo::ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .without_tasks();
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
     // Brief pause then refresh again for accurate CPU readings
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
 
     let mut procs: Vec<ProcessInfo> = sys
         .processes()
@@ -156,14 +173,16 @@ async fn processes() -> Json<Vec<ProcessInfo>> {
 }
 
 async fn network(State(state): State<AppState>) -> Json<Vec<NetworkInfo>> {
-    let networks = Networks::new_with_refreshed_list();
+    let Ok(networks) = Networks::new_with_refreshed_list() else {
+        return Json(Vec::new());
+    };
     let now = std::time::Instant::now();
 
     // Build current readings
     let mut current_readings = HashMap::new();
     for (name, data) in networks.iter() {
         current_readings.insert(
-            name.to_string(),
+            name.to_string_lossy().into_owned(),
             (data.total_received(), data.total_transmitted()),
         );
     }
@@ -344,4 +363,29 @@ pub fn router() -> Router<AppState> {
         .route("/system/port-check", get(port_check))
         .route("/system/cleanup", axum::routing::post(disk_cleanup))
         .route("/system/hostname", axum::routing::post(change_hostname))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sysinfo 0.40 lists each thread as its own entry unless tasks are switched off, so
+    /// the top-20 repeated one process under its thread names. Every pid listed must be a
+    /// thread-group leader (Tgid == pid in /proc/<pid>/status).
+    #[tokio::test]
+    async fn process_list_has_no_threads() {
+        // Threads of this test binary: more than enough of them are alive while it runs.
+        let Json(list) = processes().await;
+        assert!(!list.is_empty(), "process list came back empty");
+        for p in list {
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", p.pid)) else {
+                continue; // exited since the sample
+            };
+            let tgid = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Tgid:"))
+                .map(|v| v.trim().to_string());
+            assert_eq!(tgid, Some(p.pid.to_string()), "{} ({}) is a thread", p.name, p.pid);
+        }
+    }
 }

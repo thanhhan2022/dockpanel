@@ -1234,7 +1234,197 @@ pub async fn dns_health_check(
     })))
 }
 
-// ── DNSSEC Status ───────────────────────────────────────────────────────
+// ── DNSSEC Status & Management ──────────────────────────────────────────
+
+#[derive(serde::Deserialize)]
+pub struct UpdateDnssecRequest {
+    pub enabled: bool,
+}
+
+/// Allow-listed public view of a PowerDNS cryptokey. `privatekey` is absent by
+/// construction so private key material can never be serialized to the client.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+struct PublicDnssecKey {
+    id: u64,
+    keytype: String,
+    active: bool,
+    published: bool,
+    flags: u16,
+    protocol: Option<u8>,
+    algorithm_id: Option<u8>,
+    algorithm: String,
+    bits: Option<u32>,
+    key_tag: Option<u16>,
+    public_key: String,
+    dnskey: String,
+    ds: Vec<String>,
+}
+
+fn parse_pdns_cryptokeys(raw: &[serde_json::Value]) -> Vec<PublicDnssecKey> {
+    raw.iter()
+        .filter_map(|v| {
+            let id = v.get("id").and_then(|x| x.as_u64())?;
+            let dnskey = v
+                .get("dnskey")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut parts = dnskey.splitn(4, char::is_whitespace);
+            let parsed_flags = parts.next().and_then(|s| s.parse::<u16>().ok());
+            let protocol = parts.next().and_then(|s| s.parse::<u8>().ok());
+            let algorithm_id = parts.next().and_then(|s| s.parse::<u8>().ok());
+            let public_key = parts
+                .next()
+                .map(|s| s.split_whitespace().collect::<String>())
+                .unwrap_or_default();
+
+            let flags = v
+                .get("flags")
+                .and_then(|x| x.as_u64())
+                .and_then(|x| u16::try_from(x).ok())
+                .or(parsed_flags)
+                .unwrap_or(0);
+
+            let ds: Vec<String> = v
+                .get("ds")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| d.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        // PowerDNS also returns a SHA-1 (digest type 1) DS, and
+                        // lists it first. RFC 8624 forbids it for delegation.
+                        .filter(|s| s.split_whitespace().nth(2) != Some("1"))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let key_tag = ds
+                .first()
+                .and_then(|d| d.split_whitespace().next())
+                .and_then(|t| t.parse::<u16>().ok());
+
+            Some(PublicDnssecKey {
+                id,
+                keytype: v
+                    .get("keytype")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
+                published: v.get("published").and_then(|x| x.as_bool()).unwrap_or(false),
+                flags,
+                protocol,
+                algorithm_id,
+                algorithm: v
+                    .get("algorithm")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                bits: v
+                    .get("bits")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|x| u32::try_from(x).ok()),
+                key_tag,
+                public_key,
+                dnskey,
+                ds,
+            })
+        })
+        .collect()
+}
+
+fn build_pdns_dnssec_response(
+    zone_json: &serde_json::Value,
+    keys_raw: &[serde_json::Value],
+) -> serde_json::Value {
+    let keys = parse_pdns_cryptokeys(keys_raw);
+    let zone_dnssec = zone_json
+        .get("dnssec")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let active = zone_dnssec || keys.iter().any(|k| k.active);
+    let primary_key = keys
+        .iter()
+        .find(|k| k.active && !k.ds.is_empty())
+        .or_else(|| keys.iter().find(|k| k.active))
+        .or_else(|| keys.first());
+
+    serde_json::json!({
+        "supported": true,
+        "manageable": true,
+        "provider": "powerdns",
+        "status": if active { "active" } else { "disabled" },
+        "active": active,
+        "nsec3param": zone_json.get("nsec3param").and_then(|v| v.as_str()).unwrap_or(""),
+        "api_rectify": zone_json.get("api_rectify").and_then(|v| v.as_bool()).unwrap_or(false),
+        "ds_record": primary_key.and_then(|k| k.ds.first()).cloned(),
+        "key_tag": primary_key.and_then(|k| k.key_tag),
+        "algorithm": primary_key.map(|k| k.algorithm.clone()).filter(|s| !s.is_empty()),
+        "keys": keys,
+    })
+}
+
+fn pdns_error_message(body_text: &str, fallback: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+async fn fetch_pdns_dnssec(
+    pdns_url: &str,
+    client: &reqwest::Client,
+    headers: &reqwest::header::HeaderMap,
+    domain: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let zone_fqdn = fqdn(domain);
+
+    let zone_resp = client
+        .get(format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !zone_resp.status().is_success() {
+        let body = zone_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (get zone for dnssec): {body}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&body, "PowerDNS request failed"),
+        ));
+    }
+    let zone_json: serde_json::Value = zone_resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+
+    let keys_resp = client
+        .get(format!(
+            "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/cryptokeys"
+        ))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !keys_resp.status().is_success() {
+        let body = keys_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (get cryptokeys): {body}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&body, "PowerDNS cryptokeys request failed"),
+        ));
+    }
+    let keys_raw: Vec<serde_json::Value> = keys_resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+
+    Ok(build_pdns_dnssec_response(&zone_json, &keys_raw))
+}
 
 /// GET /api/dns/zones/{id}/dnssec — Get DNSSEC status for a zone.
 pub async fn dnssec_status(
@@ -1245,44 +1435,230 @@ pub async fn dnssec_status(
     require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
-    if zone.provider != "cloudflare" {
-        return Ok(Json(serde_json::json!({
+    match zone.provider.as_str() {
+        "powerdns" => {
+            let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+            let (client, headers) = pdns_client(&pdns_key)?;
+            let data = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+            Ok(Json(data))
+        }
+        "cloudflare" => {
+            let token = zone.cf_api_token.as_deref().unwrap_or("");
+            let (client, headers) = cf_client(token, zone.cf_api_email.as_deref())?;
+
+            let resp = client
+                .get(format!(
+                    "{CF_API}/zones/{}/dnssec",
+                    zone.cf_zone_id.as_deref().unwrap_or("")
+                ))
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| upstream_error("Cloudflare API", e))?;
+
+            let data: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| upstream_error("Cloudflare response", e))?;
+            let result = data.get("result").cloned().unwrap_or(serde_json::json!({}));
+            let status = result
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+
+            Ok(Json(serde_json::json!({
+                "supported": true,
+                "manageable": false,
+                "provider": "cloudflare",
+                "status": status,
+                "active": status == "active",
+                "ds_record": result.get("ds").cloned(),
+                "key_tag": result.get("key_tag").cloned(),
+                "algorithm": result.get("algorithm").cloned(),
+            })))
+        }
+        _ => Ok(Json(serde_json::json!({
             "supported": false,
-            "message": "DNSSEC management only available for Cloudflare zones",
-        })));
+            "manageable": false,
+            "message": "DNSSEC is only available for Cloudflare and PowerDNS zones",
+        }))),
+    }
+}
+
+/// PUT /api/dns/zones/{id}/dnssec — Enable or disable DNSSEC for a PowerDNS zone.
+pub async fn update_dnssec(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateDnssecRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    let zone = get_zone(&state, id, claims.sub).await?;
+
+    if zone.provider != "powerdns" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "DNSSEC toggling is currently supported for PowerDNS zones only",
+        ));
     }
 
-    let token = zone.cf_api_token.as_deref().unwrap_or("");
-    let (client, headers) = cf_client(token, zone.cf_api_email.as_deref())?;
+    let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+    let (client, headers) = pdns_client(&pdns_key)?;
+    let zone_fqdn = fqdn(&zone.domain);
+    let zone_url = format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}");
 
-    let resp = client
-        .get(&format!(
-            "{CF_API}/zones/{}/dnssec",
-            zone.cf_zone_id.as_deref().unwrap_or("")
-        ))
-        .headers(headers)
+    if body.enabled {
+        // Preserve any operator-chosen NSEC3PARAM; default to RFC 9276 zero-iteration NSEC3.
+        let current = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        let existing_nsec3 = current
+            .get("nsec3param")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let nsec3param = if existing_nsec3.is_empty() {
+            "1 0 0 -"
+        } else {
+            existing_nsec3
+        };
+
+        let put_resp = client
+            .put(&zone_url)
+            .headers(headers.clone())
+            .json(&serde_json::json!({
+                "dnssec": true,
+                "nsec3param": nsec3param,
+                "api_rectify": true,
+            }))
+            .send()
+            .await
+            .map_err(|e| upstream_error("PowerDNS API", e))?;
+        if !put_resp.status().is_success() {
+            let status = put_resp.status();
+            let text = put_resp.text().await.unwrap_or_default();
+            tracing::warn!("PowerDNS error (enable dnssec on {}): {text}", zone.domain);
+            let code = if status == StatusCode::UNPROCESSABLE_ENTITY {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return Err(err(code, &pdns_error_message(&text, "PowerDNS rejected DNSSEC enable")));
+        }
+
+        // PowerDNS 4.9+/5.x auto-creates a CSK when dnssec flips false -> true;
+        // if an older backend left cryptokeys empty, create one ECDSA P-256 CSK.
+        let after = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        let has_active_key = after
+            .get("keys")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|k| k.get("active").and_then(|a| a.as_bool()).unwrap_or(false)));
+        if !has_active_key {
+            let key_resp = client
+                .post(format!("{zone_url}/cryptokeys"))
+                .headers(headers.clone())
+                .json(&serde_json::json!({
+                    "keytype": "csk",
+                    "active": true,
+                    "published": true,
+                    "algorithm": "ecdsa256",
+                }))
+                .send()
+                .await
+                .map_err(|e| upstream_error("PowerDNS API", e))?;
+            if !key_resp.status().is_success() {
+                let text = key_resp.text().await.unwrap_or_default();
+                tracing::warn!("PowerDNS error (create cryptokey on {}): {text}", zone.domain);
+                return Err(err(
+                    StatusCode::BAD_GATEWAY,
+                    &pdns_error_message(&text, "PowerDNS failed to create DNSSEC key"),
+                ));
+            }
+        }
+    } else {
+        let put_resp = client
+            .put(&zone_url)
+            .headers(headers.clone())
+            .json(&serde_json::json!({
+                "dnssec": false,
+                "nsec3param": "",
+                "api_rectify": false,
+            }))
+            .send()
+            .await
+            .map_err(|e| upstream_error("PowerDNS API", e))?;
+        if !put_resp.status().is_success() {
+            let text = put_resp.text().await.unwrap_or_default();
+            tracing::warn!("PowerDNS error (disable dnssec on {}): {text}", zone.domain);
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                &pdns_error_message(&text, "PowerDNS failed to disable DNSSEC"),
+            ));
+        }
+
+        // Defensive cleanup for PowerDNS builds that retain cryptokeys after dnssec=false.
+        let remaining = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        if let Some(keys) = remaining.get("keys").and_then(|v| v.as_array()) {
+            for key in keys {
+                if let Some(key_id) = key.get("id").and_then(|v| v.as_u64()) {
+                    let del_resp = client
+                        .delete(format!("{zone_url}/cryptokeys/{key_id}"))
+                        .headers(headers.clone())
+                        .send()
+                        .await
+                        .map_err(|e| upstream_error("PowerDNS API", e))?;
+                    if !del_resp.status().is_success() && del_resp.status() != StatusCode::NOT_FOUND {
+                        let text = del_resp.text().await.unwrap_or_default();
+                        tracing::warn!("PowerDNS error (delete cryptokey {key_id} on {}): {text}", zone.domain);
+                        return Err(err(
+                            StatusCode::BAD_GATEWAY,
+                            &pdns_error_message(&text, "PowerDNS failed to remove DNSSEC key"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let rectify_resp = client
+        .put(format!("{zone_url}/rectify"))
+        .headers(headers.clone())
         .send()
         .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, &e.to_string()))?;
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !rectify_resp.status().is_success() {
+        let text = rectify_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (rectify {}): {text}", zone.domain);
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&text, "PowerDNS zone rectify failed"),
+        ));
+    }
 
-    let data: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, &e.to_string()))?;
-    let result = data.get("result").cloned().unwrap_or(serde_json::json!({}));
-    let status = result
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let action = if body.enabled {
+        "dns.dnssec.enable"
+    } else {
+        "dns.dnssec.disable"
+    };
+    let details = if body.enabled {
+        "DNSSEC enabled (NSEC3 + api_rectify)"
+    } else {
+        "DNSSEC disabled"
+    };
+    tracing::info!("{action} for PowerDNS zone {} by {}", zone.domain, claims.email);
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        action,
+        Some("dns_zone"),
+        Some(&zone.domain),
+        Some(details),
+        None,
+        claims.key_id,
+    )
+    .await;
 
-    Ok(Json(serde_json::json!({
-        "supported": true,
-        "status": status,
-        "active": status == "active",
-        "ds_record": result.get("ds").cloned(),
-        "key_tag": result.get("key_tag").cloned(),
-        "algorithm": result.get("algorithm").cloned(),
-    })))
+    let updated = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+    Ok(Json(updated))
 }
 
 // ── DNS Changelog ───────────────────────────────────────────────────────
@@ -1653,9 +2029,371 @@ pub async fn cf_purge_cache(
     })))
 }
 
+// ── PowerDNS Zone Transfers (AXFR / Secondary NS) ──────────────────────
+
+const MAX_PDNS_TRANSFER_ENTRIES: usize = 50;
+
+#[derive(serde::Deserialize)]
+pub struct UpdatePdnsTransfersRequest {
+    #[serde(default)]
+    pub allow_axfr_from: Vec<String>,
+    #[serde(default)]
+    pub also_notify: Vec<String>,
+}
+
+fn validate_axfr_entry(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid AXFR entry '{s}': use an IP, CIDR, or AUTO-NS"
+        ));
+    }
+    if s.eq_ignore_ascii_case("AUTO-NS") {
+        return Ok("AUTO-NS".to_string());
+    }
+    if crate::helpers::valid_panel_ip_entry(s) {
+        return Ok(s.to_string());
+    }
+    Err(format!(
+        "Invalid AXFR entry '{s}': use an IP, CIDR, or AUTO-NS"
+    ))
+}
+
+fn validate_notify_target(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid ALSO-NOTIFY target '{s}': use an IP or IP:port (bracket IPv6 as [addr]:port)"
+        ));
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(s.to_string());
+    }
+    if let Ok(addr) = s.parse::<std::net::SocketAddr>()
+        && addr.port() != 0
+    {
+        return Ok(s.to_string());
+    }
+    Err(format!(
+        "Invalid ALSO-NOTIFY target '{s}': use an IP or IP:port (bracket IPv6 as [addr]:port)"
+    ))
+}
+
+fn normalize_transfer_list<F>(
+    entries: &[String],
+    field: &str,
+    validate: F,
+) -> Result<Vec<String>, ApiError>
+where
+    F: Fn(&str) -> Result<String, String>,
+{
+    let mut out = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = validate(trimmed).map_err(|msg| err(StatusCode::BAD_REQUEST, &msg))?;
+        if !out.contains(&normalized) {
+            if out.len() >= MAX_PDNS_TRANSFER_ENTRIES {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{field} cannot exceed {MAX_PDNS_TRANSFER_ENTRIES} entries"),
+                ));
+            }
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_pdns_transfer_metadata(items: &[serde_json::Value]) -> (Vec<String>, Vec<String>) {
+    let mut allow_axfr_from = Vec::new();
+    let mut also_notify = Vec::new();
+    for item in items {
+        let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let values: Vec<String> = item
+            .get("metadata")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match kind {
+            "ALLOW-AXFR-FROM" => allow_axfr_from = values,
+            "ALSO-NOTIFY" => also_notify = values,
+            _ => {}
+        }
+    }
+    (allow_axfr_from, also_notify)
+}
+
+fn pdns_transfer_error_message(body_text: &str, fallback: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+async fn put_pdns_metadata(
+    client: &reqwest::Client,
+    headers: &reqwest::header::HeaderMap,
+    pdns_url: &str,
+    zone_fqdn: &str,
+    kind: &str,
+    values: &[String],
+) -> Result<(), ApiError> {
+    let resp = client
+        .put(format!(
+            "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/metadata/{kind}"
+        ))
+        .headers(headers.clone())
+        .json(&serde_json::json!({ "metadata": values }))
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (put metadata {kind} on {zone_fqdn}): {text}");
+        let code = if status == StatusCode::UNPROCESSABLE_ENTITY {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(err(
+            code,
+            &pdns_transfer_error_message(&text, "PowerDNS metadata update failed"),
+        ));
+    }
+    Ok(())
+}
+
+/// GET /api/dns/zones/{id}/pdns/transfers — Get per-zone AXFR allowlist and ALSO-NOTIFY targets.
+pub async fn pdns_get_transfers(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    let zone = get_zone(&state, id, claims.sub).await?;
+
+    if zone.provider != "powerdns" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Zone transfer settings are only available for PowerDNS zones",
+        ));
+    }
+
+    let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+    let (client, headers) = pdns_client(&pdns_key)?;
+    let zone_fqdn = fqdn(&zone.domain);
+
+    let resp = client
+        .get(format!(
+            "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/metadata"
+        ))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (get metadata on {}): {text}", zone.domain);
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_transfer_error_message(&text, "PowerDNS metadata request failed"),
+        ));
+    }
+
+    let items: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+    let (allow_axfr_from, also_notify) = parse_pdns_transfer_metadata(&items);
+
+    Ok(Json(serde_json::json!({
+        "supported": true,
+        "provider": "powerdns",
+        "domain": zone.domain,
+        "allow_axfr_from": allow_axfr_from,
+        "also_notify": also_notify,
+    })))
+}
+
+/// PUT /api/dns/zones/{id}/pdns/transfers — Update per-zone ALLOW-AXFR-FROM and ALSO-NOTIFY metadata.
+pub async fn pdns_update_transfers(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdatePdnsTransfersRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    let zone = get_zone(&state, id, claims.sub).await?;
+
+    if zone.provider != "powerdns" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Zone transfer settings are only available for PowerDNS zones",
+        ));
+    }
+
+    let allow_axfr_from =
+        normalize_transfer_list(&body.allow_axfr_from, "allow_axfr_from", validate_axfr_entry)?;
+    let also_notify =
+        normalize_transfer_list(&body.also_notify, "also_notify", validate_notify_target)?;
+
+    let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+    let (client, headers) = pdns_client(&pdns_key)?;
+    let zone_fqdn = fqdn(&zone.domain);
+
+    put_pdns_metadata(
+        &client,
+        &headers,
+        &pdns_url,
+        &zone_fqdn,
+        "ALLOW-AXFR-FROM",
+        &allow_axfr_from,
+    )
+    .await?;
+    put_pdns_metadata(
+        &client,
+        &headers,
+        &pdns_url,
+        &zone_fqdn,
+        "ALSO-NOTIFY",
+        &also_notify,
+    )
+    .await?;
+
+    let details = format!(
+        "ALLOW-AXFR-FROM={} ALSO-NOTIFY={}",
+        allow_axfr_from.len(),
+        also_notify.len()
+    );
+    tracing::info!(
+        "PowerDNS transfers updated for {} ({details}) by {}",
+        zone.domain,
+        claims.email
+    );
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "dns.pdns.transfers.update",
+        Some("dns_zone"),
+        Some(&zone.domain),
+        Some(&details),
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "supported": true,
+        "provider": "powerdns",
+        "domain": zone.domain,
+        "allow_axfr_from": allow_axfr_from,
+        "also_notify": also_notify,
+    })))
+}
+
+/// POST /api/dns/zones/{id}/pdns/notify — Queue a DNS NOTIFY to secondary nameservers.
+pub async fn pdns_notify(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    let zone = get_zone(&state, id, claims.sub).await?;
+
+    if zone.provider != "powerdns" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Zone NOTIFY is only available for PowerDNS zones",
+        ));
+    }
+
+    let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+    let (client, headers) = pdns_client(&pdns_key)?;
+    let zone_fqdn = fqdn(&zone.domain);
+
+    let resp = client
+        .put(format!(
+            "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/notify"
+        ))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (notify {}): {text}", zone.domain);
+        let code = if status == StatusCode::UNPROCESSABLE_ENTITY {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(err(
+            code,
+            &pdns_transfer_error_message(&text, "PowerDNS zone NOTIFY failed"),
+        ));
+    }
+
+    let payload: serde_json::Value = resp.json().await.unwrap_or_default();
+    let result_msg = payload
+        .get("result")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Notification queued")
+        .to_string();
+
+    tracing::info!(
+        "PowerDNS NOTIFY queued for {} by {}: {result_msg}",
+        zone.domain,
+        claims.email
+    );
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "dns.pdns.notify",
+        Some("dns_zone"),
+        Some(&zone.domain),
+        Some(&result_msg),
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "domain": zone.domain,
+        "result": result_msg,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_safe_dig_arg;
+    use super::{
+        MAX_PDNS_TRANSFER_ENTRIES, build_pdns_dnssec_response, is_safe_dig_arg,
+        normalize_transfer_list, parse_pdns_cryptokeys, parse_pdns_transfer_metadata,
+        pdns_error_message, validate_axfr_entry, validate_notify_target,
+    };
 
     #[test]
     fn dig_arg_rejects_option_injection() {
@@ -1675,5 +2413,169 @@ mod tests {
         assert!(is_safe_dig_arg("example.com", true));
         assert!(is_safe_dig_arg("sub.example.com", false));
         assert!(is_safe_dig_arg("mail-1.example.com", false));
+    }
+
+    #[test]
+    fn parse_pdns_cryptokeys_extracts_registrar_fields_and_drops_privatekey() {
+        let raw = vec![serde_json::json!({
+            "id": 1,
+            "type": "Cryptokey",
+            "keytype": "csk",
+            "active": true,
+            "published": true,
+            "flags": 257,
+            "algorithm": "ECDSAP256SHA256",
+            "bits": 256,
+            "dnskey": "257 3 13 AAAA1111BBBB2222CCCC3333==",
+            "ds": [
+                "64849 13 1 0123456789abcdef0123456789abcdef01234567",
+                "64849 13 2 e5629e72f394b97b2d0addbbf7f11aa17f3f37c853609a6cbe238a49ec70f4ae",
+                "64849 13 4 ed1f7b18370d22a2134c05d02b26713788f0d669eb4cdbe4543198fa00d71d5ad5f3d9b5e73d1a9a96722c25ca6d457d"
+            ],
+            "privatekey": "redacted-test-fixture-value"
+        })];
+
+        let parsed = parse_pdns_cryptokeys(&raw);
+        assert_eq!(parsed.len(), 1);
+        let k = &parsed[0];
+        assert_eq!(k.id, 1);
+        assert_eq!(k.keytype, "csk");
+        assert!(k.active && k.published);
+        assert_eq!(k.flags, 257);
+        assert_eq!(k.protocol, Some(3));
+        assert_eq!(k.algorithm_id, Some(13));
+        assert_eq!(k.algorithm, "ECDSAP256SHA256");
+        assert_eq!(k.bits, Some(256));
+        assert_eq!(k.key_tag, Some(64849));
+        assert_eq!(k.public_key, "AAAA1111BBBB2222CCCC3333==");
+        assert_eq!(k.ds.len(), 2);
+        assert!(k.ds.iter().all(|d| !d.starts_with("64849 13 1 ")), "SHA-1 DS offered");
+
+        let zone = serde_json::json!({
+            "dnssec": true,
+            "nsec3param": "1 0 0 -",
+            "api_rectify": true
+        });
+        let resp = build_pdns_dnssec_response(&zone, &raw);
+        let serialized = resp.to_string();
+        assert!(!serialized.contains("privatekey"), "privatekey field must never be serialized");
+        assert!(
+            !serialized.contains("redacted-test-fixture-value"),
+            "private key material leaked: {serialized}"
+        );
+        assert_eq!(resp["active"], true);
+        assert_eq!(resp["manageable"], true);
+        assert_eq!(resp["key_tag"], 64849);
+        assert_eq!(resp["nsec3param"], "1 0 0 -");
+        assert_eq!(resp["api_rectify"], true);
+    }
+
+    #[test]
+    fn build_pdns_dnssec_response_handles_disabled_zone() {
+        let zone = serde_json::json!({
+            "dnssec": false,
+            "nsec3param": "",
+            "api_rectify": false
+        });
+        let resp = build_pdns_dnssec_response(&zone, &[]);
+        assert_eq!(resp["supported"], true);
+        assert_eq!(resp["manageable"], true);
+        assert_eq!(resp["active"], false);
+        assert_eq!(resp["status"], "disabled");
+        assert_eq!(resp["keys"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn pdns_error_message_extracts_json_error_or_falls_back() {
+        assert_eq!(
+            pdns_error_message(r#"{"error":"Zone does not support DNSSEC"}"#, "fallback"),
+            "Zone does not support DNSSEC"
+        );
+        assert_eq!(pdns_error_message("not json", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn validate_axfr_entry_accepts_ips_cidrs_and_auto_ns() {
+        assert_eq!(validate_axfr_entry("AUTO-NS").unwrap(), "AUTO-NS");
+        assert_eq!(validate_axfr_entry(" auto-ns ").unwrap(), "AUTO-NS");
+        assert_eq!(validate_axfr_entry("204.42.254.5").unwrap(), "204.42.254.5");
+        assert_eq!(validate_axfr_entry("203.0.113.0/24").unwrap(), "203.0.113.0/24");
+        assert_eq!(validate_axfr_entry("2001:db8::1").unwrap(), "2001:db8::1");
+        assert_eq!(validate_axfr_entry("2001:db8::/32").unwrap(), "2001:db8::/32");
+
+        for bad in [
+            "",
+            "   ",
+            "ns1.example.com",
+            "203.0.113.1/33",
+            "2001:db8::/129",
+            "203.0.113.1 / 24",
+            "204.42.254.5:53",
+            "127.0.0.1;rm -rf /",
+        ] {
+            assert!(validate_axfr_entry(bad).is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_notify_target_accepts_ips_and_ports() {
+        assert_eq!(validate_notify_target("204.42.254.5").unwrap(), "204.42.254.5");
+        assert_eq!(validate_notify_target("2001:db8::1").unwrap(), "2001:db8::1");
+        assert_eq!(
+            validate_notify_target("198.51.100.2:5353").unwrap(),
+            "198.51.100.2:5353"
+        );
+        assert_eq!(
+            validate_notify_target("[2001:db8::2]:5353").unwrap(),
+            "[2001:db8::2]:5353"
+        );
+
+        for bad in [
+            "",
+            "AUTO-NS",
+            "ns2.example.com",
+            "203.0.113.0/24",
+            "198.51.100.2:0",
+            "[2001:db8::2]:0",
+            "198.51.100.2:99999",
+            "[2001:db8::2]",
+            "204.42.254.5 extra",
+        ] {
+            assert!(
+                validate_notify_target(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_transfer_list_dedups_and_enforces_cap() {
+        let input = vec![
+            " 204.42.254.5 ".to_string(),
+            "".to_string(),
+            "auto-ns".to_string(),
+            "204.42.254.5".to_string(),
+            "AUTO-NS".to_string(),
+        ];
+        let out = normalize_transfer_list(&input, "allow_axfr_from", validate_axfr_entry)
+            .expect("valid entries");
+        assert_eq!(out, vec!["204.42.254.5", "AUTO-NS"]);
+
+        let too_many: Vec<String> = (1..=(MAX_PDNS_TRANSFER_ENTRIES + 1))
+            .map(|i| format!("198.51.100.{i}"))
+            .collect();
+        assert!(normalize_transfer_list(&too_many, "allow_axfr_from", validate_axfr_entry).is_err());
+    }
+
+    #[test]
+    fn parse_pdns_transfer_metadata_extracts_axfr_and_notify() {
+        let raw = vec![
+            serde_json::json!({"kind": "SOA-EDIT-API", "metadata": ["DEFAULT"]}),
+            serde_json::json!({"kind": "ALLOW-AXFR-FROM", "metadata": ["AUTO-NS", " 204.42.254.5 ", ""]}),
+            serde_json::json!({"kind": "ALSO-NOTIFY", "metadata": ["204.42.254.5", "[2001:db8::1]:53"]}),
+        ];
+        let (axfr, notify) = parse_pdns_transfer_metadata(&raw);
+        assert_eq!(axfr, vec!["AUTO-NS", "204.42.254.5"]);
+        assert_eq!(notify, vec!["204.42.254.5", "[2001:db8::1]:53"]);
     }
 }

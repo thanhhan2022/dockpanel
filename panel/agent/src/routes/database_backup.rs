@@ -6,7 +6,10 @@ use axum::{
 };
 
 use super::{is_valid_name, AppState};
-use crate::services::{backups::BackupInfo, database_backup, encryption};
+use crate::services::{
+    backups::{compute_file_sha256, BackupInfo},
+    database_backup, encryption,
+};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -76,20 +79,34 @@ async fn dump(
 
     // Encrypt if key provided
     if let Some(key) = &req.encryption_key {
-        if !key.is_empty() {
-            let filepath = database_backup::get_backup_path(&req.db_name, &info.filename)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-            let enc_path = encryption::encrypt_file(&filepath, key)
-                .await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-            let enc_meta = std::fs::metadata(&enc_path)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encrypted file: {e}")))?;
-            info.filename = format!("{}.enc", info.filename);
-            info.size_bytes = enc_meta.len();
-        }
+        encrypt_dump(&req.db_name, &mut info, key).await?;
     }
 
     Ok(Json(info))
+}
+
+/// Encrypt a fresh dump in place and describe the `.enc` file instead.
+///
+/// Shared with `/external-db/dump` (GH #225) so a dump from an external server
+/// is encrypted by exactly this code, and restores and the verifier need no
+/// second path. An empty key means "not encrypted".
+pub(crate) async fn encrypt_dump(db_name: &str, info: &mut BackupInfo, key: &str) -> Result<(), ApiErr> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    let filepath = database_backup::get_backup_path(db_name, &info.filename)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let enc_path = encryption::encrypt_file(&filepath, key)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let enc_meta = std::fs::metadata(&enc_path)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encrypted file: {e}")))?;
+    info.filename = format!("{}.enc", info.filename);
+    info.size_bytes = enc_meta.len();
+    // The recorded hash must describe the file that is kept and uploaded,
+    // not the plaintext dump that no longer exists.
+    info.sha256 = compute_file_sha256(&enc_path).await;
+    Ok(())
 }
 
 /// GET /db-backups/{db_name}/list — List database backups.
@@ -140,43 +157,34 @@ async fn restore(
     let filepath = database_backup::get_backup_path(&db_name, &filename)
         .map_err(|e| err(StatusCode::NOT_FOUND, &e))?;
 
-    // If the file is encrypted, decrypt it first
-    let restore_path = if filepath.ends_with(".enc") {
-        let key = req.encryption_key.as_deref()
-            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Encryption key required for encrypted backup"))?;
-        if key.is_empty() {
-            return Err(err(StatusCode::BAD_REQUEST, "Encryption key required for encrypted backup"));
-        }
-        encryption::decrypt_file(&filepath, key)
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    } else {
-        filepath.clone()
-    };
+    // An encrypted backup is read from a temporary plaintext copy, removed when
+    // `plaintext` goes out of scope.
+    if filepath.ends_with(".enc") && req.encryption_key.as_deref().unwrap_or("").is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Encryption key required for encrypted backup"));
+    }
+    let plaintext = encryption::plaintext_of(&filepath, req.encryption_key.as_deref())
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let restore_path = plaintext.as_ref().map_or(filepath.as_str(), |p| p.path());
 
     let result = match req.db_type.as_str() {
         "mysql" | "mariadb" => {
             database_backup::restore_mysql(
-                &req.container_name, &db_name, &req.user, &req.password, &restore_path,
+                &req.container_name, &db_name, &req.user, &req.password, restore_path,
             ).await
         }
         "postgres" | "postgresql" => {
             database_backup::restore_postgres(
-                &req.container_name, &db_name, &req.user, &req.password, &restore_path,
+                &req.container_name, &db_name, &req.user, &req.password, restore_path,
             ).await
         }
         "mongo" | "mongodb" => {
             database_backup::restore_mongo(
-                &req.container_name, &db_name, &restore_path,
+                &req.container_name, &db_name, restore_path,
             ).await
         }
         _ => Err("Unsupported database type".to_string()),
     };
-
-    // Clean up decrypted temp file if we created one
-    if restore_path != filepath {
-        std::fs::remove_file(&restore_path).ok();
-    }
 
     // ⛔ 422, not 500, and the difference is the whole diagnosis. Everything that fails
     // here fails because of the FILE the caller named — a dump that is truncated, was

@@ -12,7 +12,7 @@ use super::{is_valid_container_id, is_valid_domain, is_valid_name, AppState};
 use crate::routes::nginx::SiteConfig;
 use crate::services::compose;
 use crate::services::docker_apps;
-use crate::services::{nginx, ownership, ssl, traefik};
+use crate::services::{nginx, ownership, ssl};
 
 #[derive(Deserialize)]
 struct DeployRequest {
@@ -35,9 +35,6 @@ struct DeployRequest {
     memory_mb: Option<u64>,
     /// CPU limit as percentage (e.g., 50 = 50% of one core)
     cpu_percent: Option<u64>,
-    /// When true, use Traefik file-based routing instead of nginx
-    #[serde(default)]
-    use_traefik: bool,
     /// User ID for container labeling and isolation
     user_id: Option<String>,
     /// Enable GPU passthrough (requires NVIDIA Container Toolkit)
@@ -95,7 +92,6 @@ async fn deploy(
         body.tls_mode.as_deref(),
         body.ssl_email.as_deref(),
         body.tls_certificate.as_deref(),
-        body.use_traefik,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
 
@@ -116,14 +112,13 @@ async fn deploy(
         "port": result.port,
     });
 
-    // Auto reverse proxy: Traefik (file-based dynamic config) or nginx
+    // Auto reverse proxy: an nginx vhost for the domain
     if let Some(ref domain) = body.domain {
         expose_domain(
             &state.templates,
             domain,
             body.port,
             tls,
-            body.use_traefik,
             &mut response,
         )
         .await;
@@ -186,21 +181,10 @@ pub(crate) enum TlsIntent<'a> {
 impl<'a> TlsIntent<'a> {
     /// Resolve the wire fields. `Err` is the sentence a handler answers 400
     /// with, and it is asked BEFORE any container runs.
-    /// `use_traefik` refuses `provided` HERE, before any container runs — the
-    /// same front-door discipline this function already applies to a bad
-    /// alias or a missing `ssl_email`. Until now the combination was refused
-    /// only INSIDE `expose_domain`'s Traefik branch, after `deploy_app` had
-    /// already created the container — exactly the outcome this function's
-    /// own doc comment (on the `deploy` handler above) says a request naming
-    /// an unhonourable mode must never produce: "a running container and a
-    /// warning" instead of nothing deployed. Traefik's file provider has no
-    /// per-route certificate form, so a registered certificate can never be
-    /// served through it regardless of which door the request came in by.
     pub(crate) fn from_request(
         tls_mode: Option<&str>,
         ssl_email: Option<&'a str>,
         alias: Option<&'a str>,
-        use_traefik: bool,
     ) -> Result<TlsIntent<'a>, String> {
         match tls_mode {
             // Legacy inference — an older panel that knows no mode. Kept
@@ -220,11 +204,6 @@ impl<'a> TlsIntent<'a> {
                 ),
             },
             Some("provided") => match alias {
-                Some(alias) if use_traefik => Err(format!(
-                    "tls_mode provided cannot be served through Traefik: its file provider has no \
-                     per-route certificate form for '{alias}'. Switch the reverse proxy to nginx, \
-                     or use tls_mode acme or none."
-                )),
                 Some(alias) if ssl::is_valid_cert_alias(alias) => Ok(TlsIntent::Provided { alias }),
                 Some(alias) => Err(format!(
                     "'{alias}' is not a certificate alias — 1 to 64 lowercase letters, digits or \
@@ -332,7 +311,6 @@ async fn expose_domain(
     domain: &str,
     port: u16,
     tls: TlsIntent<'_>,
-    use_traefik: bool,
     response: &mut serde_json::Value,
 ) {
     // Held for the full duration — this writes the same `nginx::vhost_target`
@@ -340,40 +318,7 @@ async fn expose_domain(
     // with no coordination before this fix. See site_lock's module doc.
     let _guard = crate::site_lock::lock_site(domain).await;
 
-    if use_traefik {
-        // --- Traefik mode: write a dynamic route config file ---
-        if let TlsIntent::Provided { alias } = tls {
-            // Traefik's file provider has no per-route certificate form the
-            // agent writes, so a registered certificate cannot reach it. Refuse
-            // in words and write nothing — a route silently written without
-            // TLS would be the HSTS outage above, one proxy over.
-            tracing::warn!("Auto-proxy (Traefik): {domain} asked for registered certificate {alias}, which only nginx can serve");
-            response["proxy_warning"] = serde_json::json!(
-                "registered certificates are served by nginx; this server proxies through Traefik"
-            );
-            response["tls_refused"] = serde_json::json!(true);
-            return;
-        }
-        let ssl = matches!(tls, TlsIntent::Acme { .. });
-        match traefik::write_route_config(domain, port, ssl) {
-            Ok(()) => {
-                response["domain"] = serde_json::json!(domain);
-                response["proxy"] = serde_json::json!("traefik");
-                response["tls_mode"] = serde_json::json!(tls.mode());
-                if ssl {
-                    response["ssl"] = serde_json::json!(true);
-                }
-                tracing::info!("Auto-proxy (Traefik): {domain} → 127.0.0.1:{port} (ssl={ssl})");
-            }
-            Err(e) => {
-                tracing::warn!("Auto-proxy (Traefik): failed to write route config for {domain}: {e}");
-                response["proxy_warning"] = serde_json::json!(format!("Traefik config failed: {e}"));
-            }
-        }
-        return;
-    }
-
-    // --- nginx mode, registered certificate: render HTTPS directly ---
+    // --- registered certificate: render HTTPS directly ---
     //
     // This arm runs BEFORE the HTTP-first write below and never reaches it. The
     // HTTP-first write is what strips the `:443` block from behind a year of
@@ -642,10 +587,6 @@ async fn unexpose_domain(domain: &str, host_port: Option<u16>, response: &mut se
     // site_lock's module doc for why removal must not interleave with a
     // concurrent expose/update on the same domain.
     let _guard = crate::site_lock::lock_site(domain).await;
-
-    // Remove Traefik dynamic route config (if it exists). The legacy-name
-    // leg inside checks ownership itself.
-    traefik::remove_route_config(domain);
 
     // Remove nginx config — only if it is still fronting THIS container.
     // The vhost is rendered from the same template a site's is, so the only
@@ -1398,7 +1339,7 @@ async fn remove(
 
     let mut response = serde_json::json!({ "success": true });
 
-    // Clean up proxy config (nginx + Traefik) + SSL certs if domain was set.
+    // Clean up proxy config (nginx) + SSL certs if domain was set.
     //
     // Every delete here is now conditional on the resource saying it belongs to
     // this app. Before, all of them fired on the label alone — so removing an
@@ -1612,14 +1553,10 @@ async fn compose_deploy(
     // The TLS shape is decided here for the same reason the port is resolved
     // below: a request the agent cannot honour is refused BEFORE any container
     // runs, not reported as a warning beside a running one.
-    // Compose stacks have no `use_traefik` field of their own (matching the
-    // literal `false` this handler already passes to `expose_domain` below) —
-    // a stack can never be Traefik-routed, so this is always the nginx arm.
     let tls = TlsIntent::from_request(
         body.tls_mode.as_deref(),
         body.ssl_email.as_deref(),
         body.tls_certificate.as_deref(),
-        false,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
 
@@ -1660,7 +1597,6 @@ async fn compose_deploy(
                 domain,
                 port,
                 tls,
-                false,
                 &mut response,
             )
             .await;
@@ -2090,7 +2026,15 @@ async fn change_image(
     let new_id = tokio::spawn(async move { docker_apps::change_container_image(&cid, &image_task).await })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("update task panicked: {e}")}))))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))))?;
+        .map_err(|e| {
+            // A failed pull leaves the running container untouched.
+            let status = if e.starts_with(docker_apps::IMAGE_PULL_FAILED) {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({"error": e})))
+        })?;
 
     Ok(Json(serde_json::json!({
         "success": true,
@@ -2196,7 +2140,7 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{container_id}/update-limits", post(update_container_limits))
         .route("/apps/gpu-info", get(gpu_info))
         .route("/apps/{container_id}/ollama/models", get(ollama_list_models))
-        .route("/apps/{container_id}/ollama/pull", post(ollama_pull_model))
+        .route("/apps/{container_id}/ollama/pull", post(ollama_pull_model).get(ollama_pull_status))
         .route("/apps/{container_id}/ollama/delete", post(ollama_delete_model))
 }
 
@@ -2245,7 +2189,148 @@ async fn ollama_list_models(
     Ok(Json(serde_json::json!({ "models": models })))
 }
 
-/// POST /apps/{container_id}/ollama/pull — Pull a model into an Ollama container.
+/// One model download in an Ollama container, kept in memory so the panel can ask how it goes.
+struct OllamaPull {
+    model: String,
+    /// "running", "done" or "failed".
+    state: &'static str,
+    /// Last progress line of `ollama pull` (it redraws one line with `\r`).
+    progress: String,
+    /// Tail of the output once the pull has ended.
+    detail: String,
+    started: std::time::Instant,
+    finished: Option<std::time::Instant>,
+}
+
+type OllamaPulls = tokio::sync::Mutex<HashMap<String, OllamaPull>>;
+
+/// One pull per container; the latest result stays until the next pull or an agent restart.
+static OLLAMA_PULLS: std::sync::OnceLock<std::sync::Arc<OllamaPulls>> = std::sync::OnceLock::new();
+
+fn ollama_pulls() -> std::sync::Arc<OllamaPulls> {
+    OLLAMA_PULLS.get_or_init(Default::default).clone()
+}
+
+/// A pull that never ends (a stalled registry) is stopped after this long.
+const OLLAMA_PULL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Drop terminal control sequences (`ESC [ ... letter`, e.g. clear-line and cursor show/hide)
+/// that `ollama pull` writes even without a terminal.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                // parameters and intermediates, then one final byte in @..~
+                while let Some(&n) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Read a pipe of `ollama pull`, keeping the newest progress line and a short tail.
+async fn ollama_pump<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    container_id: String,
+    tail: std::sync::Arc<tokio::sync::Mutex<String>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let pulls = ollama_pulls();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let chunk = strip_ansi(&String::from_utf8_lossy(&buf[..n]));
+        let line = chunk
+            .split(|c| c == '\r' || c == '\n')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .last()
+            .map(|l| l.chars().take(300).collect::<String>());
+        {
+            let mut t = tail.lock().await;
+            t.push_str(&chunk);
+            if t.len() > 4000 {
+                let mut cut = t.len() - 4000;
+                while !t.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                t.drain(..cut);
+            }
+        }
+        if let Some(line) = line {
+            if let Some(job) = pulls.lock().await.get_mut(&container_id) {
+                job.progress = line;
+            }
+        }
+    }
+}
+
+/// Run `ollama pull` to its end and record how it ended.
+async fn ollama_pull_task(container_id: String, model: String) {
+    let pulls = ollama_pulls();
+    let tail = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let outcome: Result<bool, String> = async {
+        let mut child = safe_command("docker")
+            .args(["exec", &container_id, "ollama", "pull", &model])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let out = child.stdout.take().map(|r| tokio::spawn(ollama_pump(r, container_id.clone(), tail.clone())));
+        let err = child.stderr.take().map(|r| tokio::spawn(ollama_pump(r, container_id.clone(), tail.clone())));
+        let status = tokio::time::timeout(OLLAMA_PULL_MAX, child.wait()).await;
+        // Let the readers drain what is left (they end when the pipes close).
+        for h in [out, err].into_iter().flatten() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
+        }
+        match status {
+            Err(_) => Err("Model pull stopped after 1 hour. Try a smaller model or pull manually.".to_string()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(st)) => Ok(st.success()),
+        }
+    }
+    .await;
+
+    let tail = tail.lock().await.clone();
+    let last = tail
+        .split(|c| c == '\r' || c == '\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string();
+    if let Some(job) = pulls.lock().await.get_mut(&container_id) {
+        job.finished = Some(std::time::Instant::now());
+        match outcome {
+            Ok(true) => job.state = "done",
+            Ok(false) => {
+                job.state = "failed";
+                job.detail = if last.is_empty() { "Pull failed".to_string() } else { last };
+            }
+            Err(e) => {
+                job.state = "failed";
+                job.detail = e;
+            }
+        }
+    }
+}
+
+/// POST /apps/{container_id}/ollama/pull — Start pulling a model into an Ollama container.
+/// Returns at once; a large model takes longer than any HTTP request may. Poll the GET.
 async fn ollama_pull_model(
     Path(container_id): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -2265,25 +2350,52 @@ async fn ollama_pull_model(
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid model name characters" }))));
     }
 
-    // ollama pull can take a long time for large models — 10 minute timeout
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(600),
-        safe_command("docker")
-            .args(["exec", &container_id, "ollama", "pull", model])
-            .output(),
-    )
-    .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, Json(serde_json::json!({"error": "Model pull timed out (10m). Try a smaller model or pull manually."}))))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    {
+        let pulls = ollama_pulls();
+        let mut map = pulls.lock().await;
+        if let Some(job) = map.get(&container_id) {
+            if job.state == "running" {
+                if job.model == model {
+                    return Ok(Json(serde_json::json!({ "status": "running", "model": model })));
+                }
+                return Err((StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": format!("Already pulling {} into this container; wait for it to finish", job.model)
+                }))));
+            }
+        }
+        map.insert(container_id.clone(), OllamaPull {
+            model: model.to_string(),
+            state: "running",
+            progress: String::new(),
+            detail: String::new(),
+            started: std::time::Instant::now(),
+            finished: None,
+        });
+    }
+    tokio::spawn(ollama_pull_task(container_id, model.to_string()));
+    Ok(Json(serde_json::json!({ "status": "running", "model": model })))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    Ok(Json(serde_json::json!({
-        "success": output.status.success(),
-        "stdout": stdout.chars().take(50000).collect::<String>(),
-        "stderr": stderr.chars().take(10000).collect::<String>(),
-    })))
+/// GET /apps/{container_id}/ollama/pull — State of the latest model pull in this container.
+async fn ollama_pull_status(
+    Path(container_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_valid_container_id(&container_id) {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid container ID" }))));
+    }
+    ensure_managed(&container_id).await?;
+    let pulls = ollama_pulls();
+    let map = pulls.lock().await;
+    Ok(Json(match map.get(&container_id) {
+        None => serde_json::json!({ "status": "idle" }),
+        Some(job) => serde_json::json!({
+            "status": job.state,
+            "model": job.model,
+            "progress": job.progress,
+            "error": if job.state == "failed" { job.detail.as_str() } else { "" },
+            "elapsed_secs": job.finished.unwrap_or_else(std::time::Instant::now).duration_since(job.started).as_secs(),
+        }),
+    }))
 }
 
 /// POST /apps/{container_id}/ollama/delete — Remove a model from an Ollama container.
@@ -2514,54 +2626,32 @@ mod tls_intent_tests {
     fn an_older_panel_that_sends_no_mode_keeps_the_address_rule() {
         // Presence, not content: exactly what the inference did before.
         assert_eq!(
-            TlsIntent::from_request(None, Some("ops@example.com"), None, false),
+            TlsIntent::from_request(None, Some("ops@example.com"), None),
             Ok(TlsIntent::Acme { email: "ops@example.com" })
         );
-        assert_eq!(TlsIntent::from_request(None, None, None, false), Ok(TlsIntent::None));
+        assert_eq!(TlsIntent::from_request(None, None, None), Ok(TlsIntent::None));
         // An alias without a mode is ignored, as an older panel could never send one.
-        assert_eq!(TlsIntent::from_request(None, None, Some("wild"), false), Ok(TlsIntent::None));
+        assert_eq!(TlsIntent::from_request(None, None, Some("wild")), Ok(TlsIntent::None));
     }
 
     #[test]
     fn each_mode_needs_its_own_field() {
-        assert_eq!(TlsIntent::from_request(Some("none"), Some("x@y.z"), None, false), Ok(TlsIntent::None));
+        assert_eq!(TlsIntent::from_request(Some("none"), Some("x@y.z"), None), Ok(TlsIntent::None));
         assert_eq!(
-            TlsIntent::from_request(Some("acme"), Some("x@y.z"), None, false),
+            TlsIntent::from_request(Some("acme"), Some("x@y.z"), None),
             Ok(TlsIntent::Acme { email: "x@y.z" })
         );
-        assert!(TlsIntent::from_request(Some("acme"), None, None, false).is_err());
-        assert!(TlsIntent::from_request(Some("acme"), Some("   "), None, false).is_err());
+        assert!(TlsIntent::from_request(Some("acme"), None, None).is_err());
+        assert!(TlsIntent::from_request(Some("acme"), Some("   "), None).is_err());
         assert_eq!(
-            TlsIntent::from_request(Some("provided"), None, Some("wildcard-2026"), false),
+            TlsIntent::from_request(Some("provided"), None, Some("wildcard-2026")),
             Ok(TlsIntent::Provided { alias: "wildcard-2026" })
         );
-        assert!(TlsIntent::from_request(Some("provided"), None, None, false).is_err());
+        assert!(TlsIntent::from_request(Some("provided"), None, None).is_err());
         // The alias is a directory name on this box; the grammar is enforced here too.
-        assert!(TlsIntent::from_request(Some("provided"), None, Some("../ssl"), false).is_err());
-        assert!(TlsIntent::from_request(Some("provided"), None, Some("Upper"), false).is_err());
-        assert!(TlsIntent::from_request(Some("letsencrypt"), Some("x@y.z"), None, false).is_err());
-    }
-
-    /// Traefik's file provider has no per-route certificate form — refused at
-    /// the front door now, before `deploy_app` ever creates a container,
-    /// rather than discovered afterward inside `expose_domain`'s Traefik
-    /// branch (a running container plus a warning, the exact outcome this
-    /// function exists to prevent for every other bad combination).
-    #[test]
-    fn provided_mode_is_refused_through_traefik_before_any_container_exists() {
-        assert!(TlsIntent::from_request(Some("provided"), None, Some("wildcard-2026"), true).is_err());
-        // The control: the identical alias, nginx-routed, still succeeds — this
-        // is a Traefik-specific refusal, not a blanket break of "provided".
-        assert_eq!(
-            TlsIntent::from_request(Some("provided"), None, Some("wildcard-2026"), false),
-            Ok(TlsIntent::Provided { alias: "wildcard-2026" })
-        );
-        // Other modes are unaffected by use_traefik.
-        assert_eq!(TlsIntent::from_request(Some("none"), None, None, true), Ok(TlsIntent::None));
-        assert_eq!(
-            TlsIntent::from_request(Some("acme"), Some("x@y.z"), None, true),
-            Ok(TlsIntent::Acme { email: "x@y.z" })
-        );
+        assert!(TlsIntent::from_request(Some("provided"), None, Some("../ssl")).is_err());
+        assert!(TlsIntent::from_request(Some("provided"), None, Some("Upper")).is_err());
+        assert!(TlsIntent::from_request(Some("letsencrypt"), Some("x@y.z"), None).is_err());
     }
 
     #[test]
@@ -2690,5 +2780,24 @@ mod bollard_image_format_tests {
             extract_container_id_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod ollama_pull_tests {
+    use super::strip_ansi;
+
+    /// A real `ollama pull` line (seen on a VPS, v2.256.0): the progress text is followed by
+    /// clear-line and cursor show/hide sequences that the panel showed as garbage.
+    #[test]
+    fn strip_ansi_removes_ollama_terminal_sequences() {
+        let raw = "pulling eb2c714d40d4:  99% \u{2595}\u{2588}\u{2588} \u{258f}  90 MB/ 91 MB   59 MB/s      0s\u{1b}[K\u{1b}[?25h\u{1b}[?2026l";
+        assert_eq!(
+            strip_ansi(raw),
+            "pulling eb2c714d40d4:  99% \u{2595}\u{2588}\u{2588} \u{258f}  90 MB/ 91 MB   59 MB/s      0s"
+        );
+        assert_eq!(strip_ansi("success \u{1b}[K\u{1b}[?25h"), "success ");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("cut \u{1b}[?20"), "cut ");
     }
 }

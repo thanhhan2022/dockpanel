@@ -172,9 +172,9 @@ else
 fi
 
 if has "$HOST_ENV_CODE" 'pub fn web_log_group()' \
-   && has "$HOST_ENV_CODE" 'libc::getgrnam' \
+   && has "$HOST_ENV_CODE" 'services::accounts::group_id' \
    && ! has "$(cat "$HOST_ENV")" '#[allow(dead_code)]'; then
-  ok "web_log_group resolves host group via libc::getgrnam with zero #[allow(dead_code)] helpers"
+  ok "web_log_group resolves host group via the thread-safe account lookup with zero #[allow(dead_code)] helpers"
 else
   bad "web_log_group missing or host_env.rs still carries #[allow(dead_code)] helpers"
 fi
@@ -271,12 +271,12 @@ echo
 echo "── §4 Bug #20: Cross-distro msmtp SMTP relay (services/smtp.rs) ──"
 
 if ! detect_apt_only_msmtp "$SMTP_CODE" \
-   && has "$SMTP_CODE" 'pkg::install' \
-   && has "$SMTP_CODE" 'PkgMgr::Dpkg' \
-   && has "$SMTP_CODE" 'PkgMgr::Rpm'; then
-  ok "ensure_msmtp routes Dpkg and Rpm msmtp installs through serialized pkg::install"
+   && has "$SMTP_CODE" 'pkg::install(RELAY_PACKAGES)' \
+   && has "$SMTP_CODE" 'const RELAY_PACKAGES: &[&str] = &["msmtp"];' \
+   && ! has "$SMTP_CODE" '"msmtp-mta"'; then
+  ok "ensure_msmtp installs msmtp alone (never msmtp-mta) through serialized pkg::install"
 else
-  bad "ensure_msmtp regressed or bypassed serialized pkg::install"
+  bad "ensure_msmtp bypasses pkg::install or pulls msmtp-mta, which removes Postfix (GH #193)"
 fi
 
 if ! detect_hardcoded_ca_bundle "$SMTP_CODE" && has "$SMTP_CODE" 'host_env::detect_ca_bundle()'; then
@@ -285,11 +285,12 @@ else
   bad "smtp::configure hardcodes Debian CA bundle or does not call host_env::detect_ca_bundle()"
 fi
 
-if has "$SMTP_CODE" 'host_env::write_php_ini_dropin("99-msmtp.ini"' \
+if has "$SMTP_CODE" 'host_env::remove_php_ini_dropin(' \
+   && ! has "$SMTP_CODE" 'write_php_ini_dropin' \
    && ! has "$SMTP_CODE" '/etc/php/mods-available'; then
-  ok "smtp::configure writes 99-msmtp.ini via host_env::write_php_ini_dropin"
+  ok "smtp removes the old PHP sendmail override from every PHP and never writes one"
 else
-  bad "smtp::configure regressed to Debian-only /etc/php/mods-available writes"
+  bad "smtp points PHP mail() at the relay again, which PHP cannot read (GH #193)"
 fi
 
 if has "$SMTP_CODE" 'host_env::web_log_group()' && ! has "$SMTP_CODE" '"root:www-data"'; then
@@ -309,6 +310,58 @@ if has "$HOST_ENV_TESTS" 'fn detect_ca_bundle_picks_first_present_and_falls_back
   ok "unit tests cover host_env.rs primitives and Postfix LMDB detection"
 else
   bad "expected unit tests missing in host_env.rs or mail.rs"
+fi
+
+echo
+echo "── relay_configure keeps its promise ──"
+# The relay password was written 0644 and chmod'ed afterwards with the result
+# discarded; postmap and the reload were discarded too, so a relay Postfix could
+# not authenticate against was reported as configured.
+if has "$MAIL_CODE" 'write_secret_file_atomic("/etc/postfix/sasl_passwd"' \
+   && has "$MAIL_CODE" '.mode(0o600)'; then
+  ok "sasl_passwd is created 0600 from the start, never world-readable"
+else
+  bad "sasl_passwd is not written through the 0600 helper"
+fi
+if has "$MAIL_CODE" 'postmap sasl_passwd failed' && has "$MAIL_CODE" 'postfix did not reload'; then
+  ok "relay_configure fails when postmap or the postfix reload fails"
+else
+  bad "relay_configure ignores a failed postmap or reload"
+fi
+
+if has "$MAIL_CODE" 'run_checked("chown", &["opendkim:opendkim", &private_path]).await?' \
+   && has "$MAIL_CODE" 'run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?'; then
+  ok "a DKIM key or maildir that cannot be handed to its service account fails the request"
+else
+  bad "DKIM key / maildir ownership failures are discarded again"
+fi
+
+if has "$MAIL_CODE" 'run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?' \
+   && has "$MAIL_CODE" 'run_checked("chown", &["-R", "vmail:vmail", &format!("{maildir}/{user}")]).await?' \
+   && has "$MAIL_CODE" 'chown root:dovecot failed' \
+   && has "$MAIL_CODE" 'could not restrict the archive to 0600'; then
+  ok "virtual-map postmap, restore ownership, dovecot users and the 0600 backup archive fail the request when they fail"
+else
+  bad "a virtual-map postmap / restore chown / dovecot users chown / backup chmod failure is discarded again"
+fi
+
+NGINX_RS=panel/agent/src/routes/nginx.rs
+if [ "$(grep -c 'chown_cache_dir(&cache_dir)' "$NGINX_RS")" -eq 2 ] \
+   && ! grep -q 'let _ = safe_command_sync("chown")' "$NGINX_RS" \
+   && grep -q 'fn chown_cache_dir' "$NGINX_RS"; then
+  ok "a FastCGI cache directory nginx cannot write fails the request (apply and purge) instead of reporting a working cache"
+else
+  bad "the FastCGI cache directory chown is discarded again"
+fi
+
+DEPLOY_RS=panel/agent/src/services/deploy.rs
+if grep -q 'async fn hand_tree_to_web_user(dir: &str, site: &str) -> Result<(), String>' "$DEPLOY_RS" \
+   && ! grep -q 'let _ = safe_command' <<<"$(awk '/async fn hand_tree_to_web_user/,/^}/' "$DEPLOY_RS")" \
+   && ! grep -q 'hand_tree_to_web_user(.*)\.await;' "$DEPLOY_RS" \
+   && grep -q 'could not hand it to the site.s user' panel/agent/src/services/diagnostics.rs; then
+  ok "handing a deployed tree (and a created docroot) to the site's user fails the deploy when chown/chmod fails, and .git is never left the application's"
+else
+  bad "a deploy tree / docroot ownership failure is discarded again"
 fi
 
 echo

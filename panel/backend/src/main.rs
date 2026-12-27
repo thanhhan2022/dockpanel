@@ -55,6 +55,8 @@ pub struct AppState {
     pub sessions_revoked_at: Arc<RwLock<Option<i64>>>,
     /// Deploy ownership map: deploy_id -> user_id (for SSE log access control).
     pub deploy_owners: Arc<Mutex<HashMap<uuid::Uuid, uuid::Uuid>>>,
+    /// Bulk site isolation runs by server (GH #246).
+    pub isolation_runs: routes::site_isolation::IsolationRuns,
     /// Shutdown broadcast, mirroring the one `spawn_supervised` already hands
     /// every background service. Route handlers that hold a connection open
     /// past a single request/response (the metrics websocket, every SSE
@@ -311,6 +313,7 @@ async fn main() {
         notif_tx,
         sessions_revoked_at,
         deploy_owners: Arc::new(Mutex::new(HashMap::new())),
+        isolation_runs: Default::default(),
         shutdown_tx: shutdown_tx.clone(),
         passkey_challenges: routes::passkeys::new_challenge_store(),
         panel_update_state: services::panel_update::new_state_handle(),
@@ -455,8 +458,8 @@ async fn main() {
 
     // Every verifier query is fleet-wide, so it gets the registry: an archive is read
     // on the host that wrote it. See `verify_one`.
-    let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
-    spawn_supervised("backup_verifier", &shutdown_tx, move |rx| services::backup_verifier::run(s_db.clone(), s_agents.clone(), rx));
+    let (s_db, s_agents, s_jwt) = (state.db.clone(), state.agents.clone(), state.config.jwt_secret.clone());
+    spawn_supervised("backup_verifier", &shutdown_tx, move |rx| services::backup_verifier::run(s_db.clone(), s_agents.clone(), s_jwt.clone(), rx));
 
     // Each leg resolves its own host: sites and databases per row, volumes per policy.
     // See `execute_policy`.
@@ -465,8 +468,8 @@ async fn main() {
 
     // A drill restores a backup on the server that owns it — running one elsewhere
     // certifies DR for a machine it never tested. See `dispatch_policy_drills`.
-    let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
-    spawn_supervised("drill_scheduler", &shutdown_tx, move |rx| services::drill_scheduler::run(s_db.clone(), s_agents.clone(), rx));
+    let (s_db, s_agents, s_jwt) = (state.db.clone(), state.agents.clone(), state.config.jwt_secret.clone());
+    spawn_supervised("drill_scheduler", &shutdown_tx, move |rx| services::drill_scheduler::run(s_db.clone(), s_agents.clone(), s_jwt.clone(), rx));
 
     // Each site's access log lives on the server that owns it, so this too takes
     // the registry. See `traffic_accounting_scheduler::collect_one`.
@@ -611,6 +614,7 @@ async fn main() {
     let app = Router::new()
         .merge(routes::router())
         .layer(cors)
+        .layer(axum::middleware::map_response(helpers::unbuffered_event_streams))
         .layer(TimeoutLayer::with_status_code(axum::http::StatusCode::GATEWAY_TIMEOUT, Duration::from_secs(300)))
         .layer(TraceLayer::new_for_http())
         .with_state(state);

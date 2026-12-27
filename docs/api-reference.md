@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 842 REST endpoints (546 backend + 296 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 855 REST endpoints (552 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -72,7 +72,7 @@ Get the authenticated user's profile.
 
 ---
 
-## Sites (70 endpoints)
+## Sites (73 endpoints)
 
 ### `POST /api/sites`
 Create a new site.
@@ -162,9 +162,13 @@ returns, and a certificate that is real and healthy sits behind it.
 | Method | Path | Purpose |
 |--------|------|---------|
 | PUT | `/api/sites/{id}/php` | Switch PHP version |
+| PUT | `/api/sites/{id}/app` | Set a Node.js or Python site's start command and port (`app_command`, `proxy_port`), then restart it |
+| GET | `/api/sites/{id}/app` | Whether the site's app is running, and its recent output |
 | PUT | `/api/sites/{id}/limits` | Set rate limits, upload size, PHP workers |
 | GET | `/api/sites/{id}/provision-log` | SSE stream of provisioning progress |
 | POST | `/api/sites/{id}/clone` | Clone site |
+| POST | `/api/sites/{id}/isolate` | Give a site its own system account and close its folder to other sites (owner or administrator). Answers `isolated` and, when false, `reason` |
+| POST/GET | `/api/admin/sites/isolate` | Administrators: isolate every active site of the server that is not isolated yet, in the background; `GET` reports progress, failures and how many are left |
 | GET/PUT | `/api/sites/{id}/env` | Environment variables |
 | GET | `/api/sites/{id}/health` | HTTP health check |
 | GET | `/api/sites/{id}/stats` | Bandwidth/traffic stats |
@@ -172,7 +176,7 @@ returns, and a certificate that is real and healthy sits behind it.
 | GET | `/api/sites/{id}/php-errors` | PHP error log |
 | POST/GET | `/api/sites/{id}/redirects` | URL redirects |
 | POST/GET | `/api/sites/{id}/password-protect` | HTTP basic auth |
-| POST/GET | `/api/sites/{id}/aliases` | Domain aliases |
+| POST/GET | `/api/sites/{id}/aliases` | Domain aliases (administrators may add `*.zone`) |
 | POST/GET/DELETE | `/api/sites/{id}/staging` | Staging environments |
 | GET/POST | `/api/sites/{id}/wordpress/*` | WordPress management |
 
@@ -193,6 +197,14 @@ Create a MySQL or PostgreSQL database in a Docker container.
 
 **Engines**: `postgres`, `mysql`, `mariadb`
 
+**External server** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login. `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
+
+```json
+{ "site_id": "uuid", "name": "shop", "external_server_id": "uuid", "external_mode": "provisioned" }
+```
+
+`DELETE /api/databases/{id}` only unlinks an external database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
+
 ### `GET /api/databases`
 List all databases.
 
@@ -203,11 +215,21 @@ Execute SQL query.
 { "sql": "SELECT * FROM users LIMIT 10" }
 ```
 
+### External database servers (admin only, #225)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/external-db-servers` | List registered servers. The admin password is never returned (`has_admin_credentials` says whether one is stored) |
+| POST | `/api/external-db-servers` | Register one. Body: `name`, `engine` (`postgres`/`mysql`/`mariadb`), `host`, `port`, `tls_mode` (`disable`/`prefer`/`require`/`verify-full`), optional `server_id` (only this DockPanel server may use it), optional `admin_user` + `admin_password`, `maintenance_db` (PostgreSQL), `user_host` (MySQL/MariaDB) |
+| PUT | `/api/external-db-servers/{id}` | Edit. Send `"admin_password": "********"` or leave it out to keep the stored one; `clear_admin_credentials: true` removes the login. Host and port are locked while databases use the server |
+| DELETE | `/api/external-db-servers/{id}` | Remove. Refused (409) while databases use it |
+| POST | `/api/external-db-servers/{id}/test` | Check reachability, sign-in and create rights from the server(s) that will use it |
+
 ### Other database endpoints
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| DELETE | `/api/databases/{id}` | Delete database + container |
+| DELETE | `/api/databases/{id}` | Delete database + container (external: unlink, or `?drop_remote=true` to drop it on its server) |
 | GET | `/api/databases/{id}/credentials` | Connection string |
 | GET | `/api/databases/{id}/tables` | List tables |
 | GET | `/api/databases/{id}/tables/{table}` | Table schema |
@@ -224,7 +246,7 @@ Execute SQL query.
 ## Docker Apps (25 endpoints)
 
 ### `GET /api/apps/templates`
-List available app templates (147 templates across 14 categories). **Admin only.**
+List available app templates (144 templates across 14 categories). **Admin only.**
 
 ### `POST /api/apps/deploy`
 Deploy a Docker app. **Admin only.**
@@ -485,9 +507,12 @@ Add a DNS record.
 | DELETE | `/api/dns/zones/{id}/records/{record_id}` | Delete record |
 | POST | `/api/dns/propagation` | Check propagation |
 | POST | `/api/dns/health-check` | DNS health check |
-| GET | `/api/dns/zones/{id}/dnssec` | DNSSEC status |
+| GET | `/api/dns/zones/{id}/dnssec` | DNSSEC status and registrar DS/DNSKEY records (Cloudflare & PowerDNS) |
+| PUT | `/api/dns/zones/{id}/dnssec` | Enable or disable DNSSEC for a PowerDNS zone |
 | GET | `/api/dns/zones/{id}/changelog` | Record change history |
 | GET | `/api/dns/zones/{id}/analytics` | Query volume |
+| GET/PUT | `/api/dns/zones/{id}/pdns/transfers` | View or update PowerDNS `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` metadata |
+| POST | `/api/dns/zones/{id}/pdns/notify` | Queue a PowerDNS `NOTIFY` to secondary nameservers |
 
 ---
 
@@ -760,9 +785,6 @@ leaves the stored value unchanged — there is no way to clear one through this 
 | DELETE | `/api/ssh-keys/{fingerprint}` | Remove SSH key |
 | GET/POST/POST | `/api/auto-updates/*` | Auto-update management |
 | GET/POST | `/api/backup-destinations` | Remote backup targets |
-| POST | `/api/traefik/install` | Install Traefik |
-| GET | `/api/traefik/status` | Traefik status |
-| POST | `/api/traefik/uninstall` | Remove Traefik |
 | GET | `/api/ws/metrics` | WebSocket live metrics |
 | GET | `/api/activity` | Activity audit log |
 | GET | `/api/system-logs` | System event log |

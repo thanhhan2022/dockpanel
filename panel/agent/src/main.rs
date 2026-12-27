@@ -19,6 +19,30 @@ use tracing_subscriber::EnvFilter;
 const SOCKET_PATH: &str = "/var/run/dockpanel/agent.sock";
 const CONFIG_DIR: &str = "/etc/dockpanel";
 
+/// Write the agent token owner-only FROM CREATION. A plain `fs::write` followed by
+/// a chmod leaves the token readable at the process umask in between, and the
+/// chmod's failure was thrown away; an existing looser file is re-chmodded here
+/// and that failure is returned.
+fn write_token_file(path: &str, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)?.write_all(token.as_bytes())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // `--print-unit` emits the compiled-in systemd unit and exits. This is how
@@ -78,6 +102,7 @@ async fn main() {
     std::fs::create_dir_all("/etc/dockpanel/ssl").ok();
     std::fs::create_dir_all("/var/backups/dockpanel").ok();
     std::fs::create_dir_all("/var/backups/dockpanel/databases").ok();
+    services::encryption::clear_scratch(std::path::Path::new("/var/backups/dockpanel/databases"));
     std::fs::create_dir_all("/var/backups/dockpanel/volumes").ok();
     std::fs::create_dir_all("/var/backups/dockpanel/nginx-vhosts").ok();
 
@@ -88,6 +113,7 @@ async fn main() {
     // uid every hosted site's PHP runs as. Both panel services run as root, so
     // nothing legitimate loses access. See the function's own docs.
     services::backups::secure_backup_tree();
+    services::backups::cleanup_stale_sqlite_staging();
     std::fs::create_dir_all("/var/www/acme/.well-known/acme-challenge").ok();
 
     // One-shot migration, idempotent: give static vhosts already on disk the denies
@@ -98,6 +124,12 @@ async fn main() {
     // this is the copy that reaches a fleet member. Awaited deliberately: it must
     // finish before the agent starts serving vhost writes of its own.
     services::nginx::retrofit_static_denies().await;
+
+    // Every site vhost refuses a link owned by someone other than its target (the
+    // templates say so; this brings the ones on disk along). Links first: an
+    // atomic deploy from an earlier version is root's, and would answer 403.
+    services::deploy::heal_link_owners().await;
+    services::nginx::retrofit_symlink_guard().await;
 
     // Single-writer version-disclosure hardening: ensure the global nginx
     // drop-in and PHP expose_php = Off ini exist at startup (covering
@@ -111,11 +143,8 @@ async fn main() {
         let env_token = env_token.trim().to_string();
         if !env_token.is_empty() {
             // Sync env token to file so both sources stay consistent
-            std::fs::write(&token_path, &env_token).ok();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
+            if let Err(e) = write_token_file(&token_path, &env_token) {
+                tracing::error!("Could not sync AGENT_TOKEN to {token_path}: {e}; readers of the file will see a stale token");
             }
             tracing::info!("Using agent token from AGENT_TOKEN env var");
             env_token
@@ -125,12 +154,7 @@ async fn main() {
                 Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
                 _ => {
                     let t = uuid::Uuid::new_v4().to_string();
-                    std::fs::write(&token_path, &t).expect("Failed to write agent token");
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
-                    }
+                    write_token_file(&token_path, &t).expect("Failed to write agent token");
                     tracing::info!("Generated new agent token (saved to {token_path})");
                     t
                 }
@@ -142,12 +166,7 @@ async fn main() {
             Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => {
                 let t = uuid::Uuid::new_v4().to_string();
-                std::fs::write(&token_path, &t).expect("Failed to write agent token");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
-                }
+                write_token_file(&token_path, &t).expect("Failed to write agent token");
                 tracing::info!("Generated new agent token (saved to {token_path})");
                 t
             }
@@ -160,8 +179,10 @@ async fn main() {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(&token_path) {
             let perms = meta.permissions();
-            if perms.mode() & 0o777 != 0o600 {
-                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
+            if perms.mode() & 0o777 != 0o600
+                && let Err(e) = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::error!("Could not restrict {token_path} to 0600: {e}; the agent token may be readable beyond root");
             }
         }
     }
@@ -170,7 +191,7 @@ async fn main() {
     let templates = services::nginx::init_templates();
 
     // Initialize cached System instance (refreshed per request instead of rebuilt)
-    let mut sys = System::new_all();
+    let mut sys = System::new_all().expect("sysinfo is unsupported on this platform");
     sys.refresh_all();
 
     // CPU usage is sampled on its own fixed cadence rather than inside request
@@ -203,6 +224,7 @@ async fn main() {
         .merge(routes::ssl::router())
         .merge(routes::ssl_registry::router())
         .merge(routes::database::router())
+        .merge(routes::external_db::router())
         .merge(routes::files::router())
         .merge(routes::backups::router())
         .merge(routes::logs::router())
@@ -233,7 +255,6 @@ async fn main() {
         .merge(routes::migration::router())
         .merge(routes::service_installer::router())
         .merge(routes::server_utils::router())
-        .merge(routes::traefik::router())
         .merge(routes::telemetry::router())
         .route("/auth/rotate-token", axum::routing::post(routes::rotate_token))
         .layer(middleware::from_fn_with_state(state.clone(), routes::auth_middleware))
@@ -260,12 +281,8 @@ async fn main() {
     {
         use std::os::unix::fs::PermissionsExt;
         let group_gid = ["www-data", "nginx"]
-            .iter()
-            .find_map(|name| {
-                let cname = std::ffi::CString::new(*name).ok()?;
-                let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
-                if grp.is_null() { None } else { Some(unsafe { (*grp).gr_gid }) }
-            });
+            .into_iter()
+            .find_map(services::accounts::group_id);
         if let Some(gid) = group_gid {
             let path = std::ffi::CString::new(SOCKET_PATH).expect("socket path null");
             // chown(socket, -1 (keep owner), gid) — sets group only.
@@ -297,6 +314,9 @@ async fn main() {
     // SMTPS (port 465) service in Postfix master.cf. No-op when Postfix is
     // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
     tokio::spawn(routes::mail::heal_postfix_submissions());
+
+    // Earlier versions pointed PHP `mail()` at a relay it could not use (#193).
+    tokio::spawn(services::smtp::remove_php_sendmail_override());
 
     // Give nginx back its way into SFTP sites' PHP-FPM pools. No-op without one.
     // One after the other: both rewrite SFTP sites' pools.

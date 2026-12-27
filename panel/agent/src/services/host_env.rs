@@ -18,6 +18,10 @@
 //!    Remi SCL installs use `/etc/opt/remi/php{XY}/php.d`. Writes run through
 //!    the unsandboxed escape so the agent unit's `ReadWritePaths` never has to
 //!    be widened for distro-specific PHP paths.
+//! 5. **Automatic security updates detection** — Debian/Ubuntu configures
+//!    `APT::Periodic::Unattended-Upgrade` in `/etc/apt/apt.conf.d/20auto-upgrades`,
+//!    while RHEL-family and Fedora systems use `dnf-automatic` systemd timers
+//!    and `/etc/dnf/automatic.conf`.
 
 use crate::safe_cmd::{safe_command, safe_command_unsandboxed};
 use crate::services::files::PinnedDir;
@@ -227,32 +231,12 @@ fn detect_ca_bundle_from(
     DEFAULT_CA_BUNDLE
 }
 
-#[cfg(unix)]
 fn user_exists(name: &str) -> bool {
-    let Ok(cname) = std::ffi::CString::new(name) else {
-        return false;
-    };
-    let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
-    !pw.is_null()
+    crate::services::accounts::user_ids(name).is_some()
 }
 
-#[cfg(not(unix))]
-fn user_exists(_name: &str) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn group_exists(name: &str) -> bool {
-    let Ok(cname) = std::ffi::CString::new(name) else {
-        return false;
-    };
-    let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
-    !grp.is_null()
-}
-
-#[cfg(not(unix))]
-fn group_exists(_name: &str) -> bool {
-    false
+    crate::services::accounts::group_id(name).is_some()
 }
 
 /// Resolve the `(user, group)` pair for PHP site trees (`storage/`, `wp-content/`,
@@ -445,14 +429,26 @@ pub fn hand_tree_except_git(dir: &str) {
     }
     if has_git {
         let git = dir.join(".git").to_string_lossy().into_owned();
-        let _ = crate::safe_cmd::safe_command_sync("chown").args(["-R", "root:root", &git]).output();
-        let _ = crate::safe_cmd::safe_command_sync("chmod").args(["-R", "go-rwx", &git]).output();
+        // The function returns (), so a failure here cannot reach the caller;
+        // it must at least be visible: a `.git` still owned by the web user lets
+        // that user plant hooks that root's git would run.
+        for (cmd, args) in [("chown", ["-R", "root:root"]), ("chmod", ["-R", "go-rwx"])] {
+            match crate::safe_cmd::safe_command_sync(cmd).args(args).arg(&git).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => tracing::warn!(
+                    "{cmd} on {git} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => tracing::warn!("Could not run {cmd} on {git}: {e}"),
+            }
+        }
     }
 }
 
 /// [`hand_tree_except_git`] for async callers (recursive `chown` on a large site
 /// must not hold a runtime worker).
 pub async fn hand_tree_except_git_async(dir: &str) {
+    let _held = crate::services::site_user::hold_path(Path::new(dir)).await;
     let dir = dir.to_string();
     let _ = tokio::task::spawn_blocking(move || hand_tree_except_git(&dir)).await;
 }
@@ -633,6 +629,43 @@ fn php_ini_dropin_argv(filename: &str, content: &str) -> Option<(Vec<String>, us
     Some((argv, count))
 }
 
+/// The drop-ins named `filename` that hold exactly `content`.
+fn php_ini_dropins_matching(root: &Path, filename: &str, content: &str) -> Vec<PathBuf> {
+    discover_php_ini_dirs_from(root)
+        .into_iter()
+        .map(|dir| dir.join(filename))
+        .filter(|path| std::fs::read_to_string(path).is_ok_and(|c| c == content))
+        .collect()
+}
+
+/// Remove the drop-in `filename` from every PHP ini directory where it still
+/// holds exactly `content`. Returns how many were removed.
+pub async fn remove_php_ini_dropin(filename: &str, content: &str) -> usize {
+    if !is_valid_ini_filename(filename) {
+        return 0;
+    }
+    let paths = php_ini_dropins_matching(Path::new("/"), filename, content);
+    if paths.is_empty() {
+        return 0;
+    }
+    let mut cmd = safe_command_unsandboxed("rm", &[]);
+    cmd.args(["-f", "--"]).args(&paths);
+    match cmd.output().await {
+        Ok(o) if o.status.success() => paths.len(),
+        Ok(o) => {
+            tracing::warn!(
+                "Failed to remove PHP ini drop-in {filename}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            0
+        }
+        Err(e) => {
+            tracing::warn!("Failed to run rm for PHP ini drop-in {filename}: {e}");
+            0
+        }
+    }
+}
+
 fn log_php_ini_write_result(
     filename: &str,
     count: usize,
@@ -671,9 +704,349 @@ pub async fn write_php_ini_dropin(filename: &str, content: &str) {
     log_php_ini_write_result(filename, count, cmd.output().await);
 }
 
+/// Returns `true` when `/etc/apt/apt.conf.d/20auto-upgrades` enables
+/// `APT::Periodic::Unattended-Upgrade` with a positive day interval (e.g. `"1"`).
+///
+/// Last effective directive wins, matching APT configuration semantics, and
+/// `//` / `#` comments are ignored.
+pub(crate) fn apt_auto_updates_enabled(content: &str) -> bool {
+    let mut enabled = false;
+    for raw in content.lines() {
+        let line = raw
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("APT::Periodic::Unattended-Upgrade") {
+            continue;
+        }
+        let rest = parts.next().unwrap_or("").trim_start();
+        if let Some(after_open) = rest.strip_prefix('"')
+            && let Some((val, _)) = after_open.split_once('"')
+        {
+            enabled = val.trim().parse::<u32>().is_ok_and(|n| n > 0);
+        }
+    }
+    enabled
+}
+
+/// Returns `true` when `/etc/dnf/automatic.conf` sets `apply_updates` to a
+/// truthy INI boolean (`yes`, `true`, `1`, `on`) inside `[commands]`.
+///
+/// Stock RHEL-family `dnf-automatic` packages ship with `apply_updates = no`,
+/// so checking the timer alone without this parser would report download-only
+/// hosts as patched.
+pub(crate) fn dnf_automatic_applies_updates(content: &str) -> bool {
+    let mut in_commands = false;
+    let mut apply = false;
+    for raw in content.lines() {
+        let line = raw
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_commands = line[1..line.len() - 1].trim().eq_ignore_ascii_case("commands");
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("apply_updates")
+        {
+            let val = v.trim();
+            apply = val.eq_ignore_ascii_case("yes")
+                || val.eq_ignore_ascii_case("true")
+                || val.eq_ignore_ascii_case("on")
+                || val == "1";
+        }
+    }
+    apply
+}
+
+async fn is_systemd_unit_active(unit: &str) -> bool {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(["is-active", "--quiet", unit]);
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success())
+}
+
+/// Returns `true` when automatic package updates are actively configured and
+/// enabled for this host's package-manager family.
+///
+/// - **RPM:** `dnf-automatic-install.timer` is active (passes `--installupdates`
+///   regardless of `automatic.conf`), or `dnf-automatic.timer` /
+///   `dnf5-automatic.timer` is active with `apply_updates = yes` under
+///   `[commands]` in `/etc/dnf/automatic.conf`. Download-only and notify-only
+///   timers do not count.
+/// - **APT:** `/etc/apt/apt.conf.d/20auto-upgrades` enables
+///   `APT::Periodic::Unattended-Upgrade` with a positive interval.
+pub async fn is_auto_updates_enabled() -> bool {
+    match crate::services::pkg::manager().await {
+        crate::services::pkg::PkgMgr::Rpm => {
+            if is_systemd_unit_active("dnf-automatic-install.timer").await {
+                return true;
+            }
+            if is_systemd_unit_active("dnf-automatic.timer").await
+                || is_systemd_unit_active("dnf5-automatic.timer").await
+            {
+                return tokio::fs::read_to_string("/etc/dnf/automatic.conf")
+                    .await
+                    .is_ok_and(|c| dnf_automatic_applies_updates(&c));
+            }
+            false
+        }
+        crate::services::pkg::PkgMgr::Dpkg | crate::services::pkg::PkgMgr::Unknown => {
+            tokio::fs::read_to_string("/etc/apt/apt.conf.d/20auto-upgrades")
+                .await
+                .is_ok_and(|c| apt_auto_updates_enabled(&c))
+        }
+    }
+}
+
+/// The timers the RHEL family's package ships. `dnf-automatic-install.timer`
+/// installs updates whatever `automatic.conf` says; the other two obey
+/// `apply_updates`, which the package leaves at `no`.
+const DNF_AUTOMATIC_TIMERS: [&str; 3] = [
+    "dnf-automatic-install.timer",
+    "dnf-automatic.timer",
+    "dnf5-automatic.timer",
+];
+
+/// Is this unit file known to systemd? A timer that is merely disabled still is.
+async fn systemd_unit_file_exists(unit: &str) -> bool {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(["list-unit-files", "--no-legend", unit]);
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+
+async fn systemctl_ok(args: &[&str]) -> Result<(), String> {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(args);
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| format!("systemctl {} timed out", args.join(" ")))?
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "systemctl {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// `automatic.conf` with `apply_updates = yes` under `[commands]`: the existing
+/// line is rewritten, or one is added (with the section, if the file has none).
+/// Every other line is kept as it was.
+pub(crate) fn dnf_automatic_with_apply_updates(content: &str) -> String {
+    const LINE: &str = "apply_updates = yes";
+    let mut out: Vec<String> = Vec::new();
+    let mut in_commands = false;
+    let mut after_header: Option<usize> = None;
+    let mut written = false;
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_commands = t[1..t.len() - 1].trim().eq_ignore_ascii_case("commands");
+            out.push(raw.to_string());
+            if in_commands && after_header.is_none() {
+                after_header = Some(out.len());
+            }
+            continue;
+        }
+        if in_commands
+            && !t.starts_with('#')
+            && !t.starts_with(';')
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("apply_updates"))
+        {
+            // The last `apply_updates` wins when read back, so a repeat is dropped.
+            if !written {
+                out.push(LINE.to_string());
+                written = true;
+            }
+            continue;
+        }
+        out.push(raw.to_string());
+    }
+    if !written {
+        match after_header {
+            Some(i) => out.insert(i, LINE.to_string()),
+            None => {
+                out.push("[commands]".to_string());
+                out.push(LINE.to_string());
+            }
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+/// What `write_file_unsandboxed` runs: `$1` is the content in base64, `$2` the
+/// file. It rewrites the file in place, so an existing file keeps its owner,
+/// mode and SELinux label.
+const WRITE_FILE_SCRIPT: &str = r#"set -e; umask 022; printf %s "$1" | base64 -d > "$2""#;
+
+/// Write a file the agent's sandbox keeps read-only (`/etc/dnf` is not among its
+/// `ReadWritePaths`) by running the write outside it, as `write_php_ini_dropin`
+/// does. The content travels as base64 so it can hold any character.
+async fn write_file_unsandboxed(path: &str, content: &str) -> Result<(), String> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+    let mut cmd = safe_command_unsandboxed("bash", &[]);
+    cmd.args(["-c", WRITE_FILE_SCRIPT, "_", &encoded, path]);
+    let out = cmd.output().await.map_err(|e| format!("Failed to write {path}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to write {path}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Turn automatic updates on for the RHEL family: install the package, make
+/// sure the timer will apply what it downloads, and start the timer. Ends by
+/// asking `is_auto_updates_enabled`, the same judge the status page uses, so
+/// "enabled" is only ever said when the host really is.
+pub async fn enable_rpm_auto_updates() -> Result<(), String> {
+    crate::services::pkg::install(&["unattended-upgrades"]).await?;
+
+    let timer = if systemd_unit_file_exists("dnf-automatic-install.timer").await {
+        "dnf-automatic-install.timer"
+    } else {
+        let timer = if systemd_unit_file_exists("dnf5-automatic.timer").await {
+            "dnf5-automatic.timer"
+        } else if systemd_unit_file_exists("dnf-automatic.timer").await {
+            "dnf-automatic.timer"
+        } else {
+            return Err("dnf-automatic is installed but ships no update timer".into());
+        };
+        let conf = "/etc/dnf/automatic.conf";
+        let current = tokio::fs::read_to_string(conf).await.unwrap_or_default();
+        write_file_unsandboxed(conf, &dnf_automatic_with_apply_updates(&current)).await?;
+        timer
+    };
+    systemctl_ok(&["enable", "--now", timer]).await?;
+
+    if is_auto_updates_enabled().await {
+        Ok(())
+    } else {
+        Err(format!("{timer} was started but the host does not report automatic updates as on"))
+    }
+}
+
+/// Turn automatic updates off for the RHEL family: stop every update timer the
+/// package ships, then confirm the host no longer reports them as on.
+pub async fn disable_rpm_auto_updates() -> Result<(), String> {
+    for timer in DNF_AUTOMATIC_TIMERS {
+        if systemd_unit_file_exists(timer).await {
+            systemctl_ok(&["disable", "--now", timer]).await?;
+        }
+    }
+    if is_auto_updates_enabled().await {
+        Err("an update timer is still active after disabling it".into())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnf_automatic_apply_updates_is_rewritten_in_place() {
+        let stock = "[commands]\n# What kind of update to use\nupgrade_type = default\napply_updates = no\n\n[emitters]\nemit_via = stdio\n";
+        let got = dnf_automatic_with_apply_updates(stock);
+        assert_eq!(
+            got,
+            "[commands]\n# What kind of update to use\nupgrade_type = default\napply_updates = yes\n\n[emitters]\nemit_via = stdio\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+        assert!(!dnf_automatic_applies_updates(stock));
+    }
+
+    #[test]
+    fn dnf_automatic_apply_updates_is_added_where_it_is_missing() {
+        let no_key = "[commands]\nupgrade_type = default\n[emitters]\nemit_via = stdio\n";
+        let got = dnf_automatic_with_apply_updates(no_key);
+        assert_eq!(
+            got,
+            "[commands]\napply_updates = yes\nupgrade_type = default\n[emitters]\nemit_via = stdio\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+
+        let no_section = dnf_automatic_with_apply_updates("[emitters]\nemit_via = stdio\n");
+        assert_eq!(no_section, "[emitters]\nemit_via = stdio\n[commands]\napply_updates = yes\n");
+        assert!(dnf_automatic_applies_updates(&no_section));
+
+        let empty = dnf_automatic_with_apply_updates("");
+        assert_eq!(empty, "[commands]\napply_updates = yes\n");
+    }
+
+    #[test]
+    fn dnf_automatic_apply_updates_leaves_other_sections_and_comments_alone() {
+        let conf = "[emitters]\napply_updates = no\n[commands]\n# apply_updates = no\napply_updates = no\napply_updates = no\n";
+        let got = dnf_automatic_with_apply_updates(conf);
+        assert_eq!(
+            got,
+            "[emitters]\napply_updates = no\n[commands]\n# apply_updates = no\napply_updates = yes\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+        // Running it again changes nothing.
+        assert_eq!(dnf_automatic_with_apply_updates(&got), got);
+    }
+
+    /// The script itself, run for real on a temp file: content with quotes,
+    /// `$` and newlines arrives byte for byte, and an existing file is rewritten
+    /// in place (same inode), not replaced.
+    #[test]
+    fn write_file_script_writes_content_exactly_and_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("dockpanel-test-write-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("automatic.conf");
+        std::fs::write(&file, "old\n").unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let content = "[commands]\napply_updates = yes\nx = \"a $b `c` 'd'\"\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+        let status = std::process::Command::new("bash")
+            .args(["-c", WRITE_FILE_SCRIPT, "_", &encoded, file.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn detect_ca_bundle_picks_first_present_and_falls_back() {
@@ -891,5 +1264,91 @@ mod tree_handover_tests {
     fn a_missing_directory_is_an_empty_plan() {
         let (kids, has_git) = tree_handover_plan(std::path::Path::new("/nonexistent/dockpanel-x"));
         assert!(kids.is_empty() && !has_git);
+    }
+}
+
+#[cfg(test)]
+mod dropin_removal_tests {
+    use super::php_ini_dropins_matching;
+
+    #[test]
+    fn only_an_untouched_dropin_is_selected_for_removal() {
+        let root = std::env::temp_dir().join(format!("dockpanel-dropin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (version, content) in [("8.2", "ours\n"), ("8.3", "ours\n; edited by hand\n")] {
+            let sapi = root.join(format!("etc/php/{version}/fpm"));
+            std::fs::create_dir_all(sapi.join("conf.d")).unwrap();
+            std::fs::write(sapi.join("php.ini"), "").unwrap();
+            std::fs::write(sapi.join("conf.d/99-x.ini"), content).unwrap();
+        }
+        let found = php_ini_dropins_matching(&root, "99-x.ini", "ours\n");
+        assert_eq!(found, vec![root.join("etc/php/8.2/fpm/conf.d/99-x.ini")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod auto_updates_tests {
+    use super::{apt_auto_updates_enabled, dnf_automatic_applies_updates};
+
+    #[test]
+    fn apt_auto_updates_parses_unattended_upgrade_directive() {
+        let enabled = "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+        assert!(apt_auto_updates_enabled(enabled));
+
+        let weekly = "APT::Periodic::Unattended-Upgrade \"7\";\n";
+        assert!(apt_auto_updates_enabled(weekly));
+
+        // Disabled via panel toggle leaves the file on disk with "0".
+        let disabled = "APT::Periodic::Update-Package-Lists \"0\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(disabled));
+
+        // Update-Package-Lists "1" alone must not masquerade as Unattended-Upgrade enabled.
+        let list_only = "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(list_only));
+
+        // Commented-out directive is ignored.
+        let commented = "// APT::Periodic::Unattended-Upgrade \"1\";\n# APT::Periodic::Unattended-Upgrade \"1\";\n";
+        assert!(!apt_auto_updates_enabled(commented));
+
+        // Last effective directive wins.
+        let overridden_off = "APT::Periodic::Unattended-Upgrade \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(overridden_off));
+
+        let overridden_on = "APT::Periodic::Unattended-Upgrade \"0\";\nAPT::Periodic::Unattended-Upgrade \"1\"; // daily\n";
+        assert!(apt_auto_updates_enabled(overridden_on));
+
+        // Longer directive prefix must not match.
+        let longer = "APT::Periodic::Unattended-Upgrade-Extra \"1\";\n";
+        assert!(!apt_auto_updates_enabled(longer));
+        assert!(!apt_auto_updates_enabled(""));
+    }
+
+    #[test]
+    fn dnf_automatic_parses_commands_apply_updates() {
+        let alma10_enabled = "[commands]\nupgrade_type = security\ndownload_updates = yes\napply_updates = yes\n[emitters]\nemit_via = stdio\n";
+        assert!(dnf_automatic_applies_updates(alma10_enabled));
+
+        // Stock default on EL9/EL10 ships with apply_updates = no.
+        let stock_default = "[commands]\nupgrade_type = default\ndownload_updates = yes\napply_updates = no\n";
+        assert!(!dnf_automatic_applies_updates(stock_default));
+
+        // Truthy INI boolean spellings and inline comments.
+        for val in ["YES", "true", "True", "1", "on", "yes # enabled"] {
+            let cfg = format!("[commands]\napply_updates = {val}\n");
+            assert!(dnf_automatic_applies_updates(&cfg), "expected truthy for {val}");
+        }
+
+        // Commented out or in a different INI section must not count.
+        let commented = "[commands]\n# apply_updates = yes\n; apply_updates = true\n";
+        assert!(!dnf_automatic_applies_updates(commented));
+
+        let wrong_section = "[email]\napply_updates = yes\n[commands]\nupgrade_type = security\n";
+        assert!(!dnf_automatic_applies_updates(wrong_section));
+
+        // Last setting in [commands] wins.
+        let last_wins = "[commands]\napply_updates = yes\napply_updates = no\n";
+        assert!(!dnf_automatic_applies_updates(last_wins));
+        assert!(!dnf_automatic_applies_updates(""));
     }
 }

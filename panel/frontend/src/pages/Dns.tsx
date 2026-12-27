@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import ConfirmDialog from "../components/ConfirmDialog";
@@ -38,11 +38,34 @@ interface HealthCheckResult {
   total: number;
 }
 
+interface DnssecKey {
+  id: number;
+  keytype: string;
+  active: boolean;
+  published: boolean;
+  flags: number;
+  protocol?: number | null;
+  algorithm_id?: number | null;
+  algorithm: string;
+  bits?: number | null;
+  key_tag?: number | null;
+  public_key: string;
+  dnskey: string;
+  ds: string[];
+}
+
 interface DnssecStatus {
   supported: boolean;
+  manageable?: boolean;
+  provider?: string;
   active: boolean;
   status?: string;
-  ds_record?: string;
+  nsec3param?: string;
+  api_rectify?: boolean;
+  ds_record?: string | null;
+  key_tag?: number | null;
+  algorithm?: string | null;
+  keys?: DnssecKey[];
 }
 
 interface ChangelogData {
@@ -63,6 +86,10 @@ const RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"];
 export default function Dns() {
   const [zones, setZones] = useState<DnsZone[]>([]);
   const [selectedZone, setSelectedZone] = useState<DnsZone | null>(null);
+  // The zone on screen right now. A response for a zone the operator has since
+  // left must not be written into the page: its transfer addresses would sit in
+  // the form of the zone now shown, and Save would put them on that zone.
+  const activeZoneId = useRef<string | null>(null);
   const [records, setRecords] = useState<DnsRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingRecords, setLoadingRecords] = useState(false);
@@ -114,8 +141,11 @@ export default function Dns() {
   const [healthCheck, setHealthCheck] = useState<HealthCheckResult | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
-  // DNSSEC Status (Feature #7)
+  // DNSSEC Status & Management (Feature #7)
   const [dnssec, setDnssec] = useState<DnssecStatus | null>(null);
+  const [showDnssec, setShowDnssec] = useState(false);
+  const [updatingDnssec, setUpdatingDnssec] = useState(false);
+  const [copiedValue, setCopiedValue] = useState("");
 
   // Bulk Record Management (Feature #8)
   const [selectedRecords, setSelectedRecords] = useState<Set<string>>(new Set());
@@ -137,6 +167,14 @@ export default function Dns() {
   const [cfCachePurging, setCfCachePurging] = useState(false);
   const [cfMsg, setCfMsg] = useState("");
 
+  // PowerDNS Zone Transfers (AXFR / Secondary NS)
+  const [showTransfers, setShowTransfers] = useState(false);
+  const [loadingTransfers, setLoadingTransfers] = useState(false);
+  const [savingTransfers, setSavingTransfers] = useState(false);
+  const [notifyingSecondaries, setNotifyingSecondaries] = useState(false);
+  const [axfrText, setAxfrText] = useState("");
+  const [notifyText, setNotifyText] = useState("");
+
   const loadZones = async () => {
     try {
       const data = await api.get<DnsZone[]>("/dns/zones");
@@ -153,29 +191,38 @@ export default function Dns() {
   };
 
   const selectZone = async (zone: DnsZone) => {
+    activeZoneId.current = zone.id;
     setSelectedZone(zone);
     setLoadingRecords(true);
     setSelectedRecords(new Set());
     setHealthCheck(null);
     setShowChangelog(false);
+    setShowTransfers(false);
+    setAxfrText("");
+    setNotifyText("");
     setDnssec(null);
+    setShowDnssec(false);
     setAnalytics(null);
     try {
       const data = await api.get<{ records: DnsRecord[] }>(`/dns/zones/${zone.id}/records`);
       const recs = data.records || [];
-      setRecords(recs);
       setZoneCounts(prev => ({ ...prev, [zone.id]: recs.length }));
+      if (activeZoneId.current === zone.id) setRecords(recs);
     } catch (e) {
-      setMessage({ text: e instanceof Error ? e.message : "Failed to load records", type: "error" });
-      setRecords([]);
+      if (activeZoneId.current === zone.id) {
+        setMessage({ text: e instanceof Error ? e.message : "Failed to load records", type: "error" });
+        setRecords([]);
+      }
     } finally {
-      setLoadingRecords(false);
+      if (activeZoneId.current === zone.id) setLoadingRecords(false);
     }
-    // Load DNSSEC, analytics, and settings for Cloudflare zones
+    // Load DNSSEC for both Cloudflare and PowerDNS; analytics/settings for Cloudflare
     setCfSettings(null);
     setCfMsg("");
-    if (zone.provider === "cloudflare") {
+    if (zone.provider === "cloudflare" || zone.provider === "powerdns") {
       loadDnssec(zone.id);
+    }
+    if (zone.provider === "cloudflare") {
       loadAnalytics(zone.id);
       loadCfSettings(zone.id);
     }
@@ -291,7 +338,7 @@ export default function Dns() {
     if (type === "delete-zone" && data) {
       try {
         await api.delete(`/dns/zones/${data.id}`);
-        if (selectedZone?.id === data.id) { setSelectedZone(null); setRecords([]); }
+        if (selectedZone?.id === data.id) { activeZoneId.current = null; setSelectedZone(null); setRecords([]); }
         loadZones();
       } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Delete failed", type: "error" }); }
     } else if (type === "delete-record" && selectedZone && data) {
@@ -318,6 +365,8 @@ export default function Dns() {
       selectZone(selectedZone);
     } else if (type === "purge-everything") {
       purgeCfCache();
+    } else if (type === "disable-dnssec") {
+      setDnssecEnabled(false);
     }
   };
 
@@ -452,13 +501,47 @@ export default function Dns() {
     }
   };
 
-  // ── DNSSEC Status (Feature #7) ───────────────────────────────────────
+  // ── DNSSEC Status & Management (Feature #7) ──────────────────────────
   const loadDnssec = async (zoneId: string) => {
     try {
       const data = await api.get<DnssecStatus>(`/dns/zones/${zoneId}/dnssec`);
-      setDnssec(data);
+      if (activeZoneId.current === zoneId) setDnssec(data);
     } catch {
-      setDnssec(null);
+      if (activeZoneId.current === zoneId) setDnssec(null);
+    }
+  };
+
+  const setDnssecEnabled = async (enabled: boolean) => {
+    if (!selectedZone) return;
+    setUpdatingDnssec(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.put<DnssecStatus>(`/dns/zones/${selectedZone.id}/dnssec`, { enabled });
+      setDnssec(data);
+      setShowDnssec(true);
+      setMessage({
+        text: enabled
+          ? "DNSSEC enabled. Add the DS or DNSKEY record below at your domain registrar."
+          : "DNSSEC disabled and keys removed.",
+        type: "success",
+      });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to update DNSSEC",
+        type: "error",
+      });
+    } finally {
+      setUpdatingDnssec(false);
+    }
+  };
+
+  const copyDnssecText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedValue(key);
+      window.setTimeout(() => setCopiedValue(prev => (prev === key ? "" : prev)), 2000);
+    } catch {
+      setMessage({ text: "Failed to copy to clipboard", type: "error" });
     }
   };
 
@@ -474,6 +557,92 @@ export default function Dns() {
       setMessage({ text: "Failed to load changelog", type: "error" });
     } finally {
       setLoadingChangelog(false);
+    }
+  };
+
+  // ── PowerDNS Zone Transfers (AXFR / Secondary NS) ────────────────────
+  const parseEntryLines = (raw: string): string[] =>
+    raw
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+  const loadTransfers = async () => {
+    if (!selectedZone) return;
+    if (showTransfers) {
+      setShowTransfers(false);
+      return;
+    }
+    const zoneId = selectedZone.id;
+    setLoadingTransfers(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.get<{ allow_axfr_from: string[]; also_notify: string[] }>(
+        `/dns/zones/${zoneId}/pdns/transfers`,
+      );
+      if (activeZoneId.current !== zoneId) return;
+      setAxfrText((data.allow_axfr_from || []).join("\n"));
+      setNotifyText((data.also_notify || []).join("\n"));
+      setShowTransfers(true);
+    } catch (e) {
+      if (activeZoneId.current !== zoneId) return;
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to load zone transfer settings",
+        type: "error",
+      });
+    } finally {
+      setLoadingTransfers(false);
+    }
+  };
+
+  const saveTransfers = async () => {
+    if (!selectedZone) return;
+    const zoneId = selectedZone.id;
+    setSavingTransfers(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.put<{ allow_axfr_from: string[]; also_notify: string[] }>(
+        `/dns/zones/${zoneId}/pdns/transfers`,
+        {
+          allow_axfr_from: parseEntryLines(axfrText),
+          also_notify: parseEntryLines(notifyText),
+        },
+      );
+      if (activeZoneId.current !== zoneId) return;
+      setAxfrText((data.allow_axfr_from || []).join("\n"));
+      setNotifyText((data.also_notify || []).join("\n"));
+      setMessage({ text: "Zone transfer settings saved", type: "success" });
+    } catch (e) {
+      if (activeZoneId.current !== zoneId) return;
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to save zone transfer settings",
+        type: "error",
+      });
+    } finally {
+      setSavingTransfers(false);
+    }
+  };
+
+  const triggerNotify = async () => {
+    if (!selectedZone) return;
+    setNotifyingSecondaries(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.post<{ result?: string }>(
+        `/dns/zones/${selectedZone.id}/pdns/notify`,
+        {},
+      );
+      setMessage({
+        text: data.result || "DNS NOTIFY queued for secondary nameservers",
+        type: "success",
+      });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to send DNS NOTIFY",
+        type: "error",
+      });
+    } finally {
+      setNotifyingSecondaries(false);
     }
   };
 
@@ -829,13 +998,18 @@ export default function Dns() {
                       <h2 className="text-base sm:text-lg font-semibold text-dark-50 font-mono truncate">{selectedZone.domain}</h2>
                       {providerBadge(selectedZone.provider)}
                       {dnssec && dnssec.supported && (
-                        <span className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded ${
-                          dnssec.active
-                            ? "bg-rust-500/15 text-rust-400 border border-rust-500/20"
-                            : "bg-dark-700 text-dark-300 border border-dark-500"
-                        }`}>
+                        <button
+                          type="button"
+                          onClick={() => setShowDnssec(v => !v)}
+                          title="Inspect or manage DNSSEC records"
+                          className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded cursor-pointer transition-colors ${
+                            dnssec.active
+                              ? "bg-rust-500/15 text-rust-400 border border-rust-500/20 hover:bg-rust-500/25"
+                              : "bg-dark-700 text-dark-300 border border-dark-500 hover:text-dark-100"
+                          }`}
+                        >
                           {dnssec.active ? "DNSSEC" : "No DNSSEC"}
-                        </span>
+                        </button>
                       )}
                     </div>
                     <p className="text-xs text-dark-200">{records.length} record{records.length !== 1 ? "s" : ""}</p>
@@ -859,10 +1033,37 @@ export default function Dns() {
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium transition-colors">
                       Templates
                     </button>
+                    {dnssec && dnssec.supported && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDnssec(v => !v)}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium transition-colors ${
+                          showDnssec
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        DNSSEC
+                      </button>
+                    )}
                     <button onClick={runHealthCheck} disabled={checkingHealth}
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {checkingHealth ? "Checking..." : "Health Check"}
                     </button>
+                    {!isCloudflare && (
+                      <button
+                        type="button"
+                        onClick={loadTransfers}
+                        disabled={loadingTransfers}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium disabled:opacity-50 transition-colors ${
+                          showTransfers
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        {loadingTransfers ? "Loading..." : "Transfers"}
+                      </button>
+                    )}
                     <button onClick={loadChangelog} disabled={loadingChangelog}
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {loadingChangelog ? "Loading..." : "Changelog"}
@@ -1161,6 +1362,242 @@ export default function Dns() {
                     <p className={`text-xs mt-3 font-medium ${propagation.fully_propagated ? "text-rust-400" : "text-warn-400"}`}>
                       {propagation.propagated}/{propagation.total} resolvers responding
                     </p>
+                  </div>
+                </div>
+              )}
+
+              {/* DNSSEC Status & Registrar Keys (Feature #7) */}
+              {showDnssec && dnssec && dnssec.supported && (
+                <div className="px-4 sm:px-5 py-4 border-t border-dark-600">
+                  <div className="bg-dark-900 rounded-lg border border-dark-500 p-4 space-y-4">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                          DNSSEC — {selectedZone.domain}
+                        </h4>
+                        <span className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded ${
+                          dnssec.active
+                            ? "bg-rust-500/15 text-rust-400 border border-rust-500/20"
+                            : "bg-dark-700 text-dark-300 border border-dark-500"
+                        }`}>
+                          {dnssec.active ? "Active" : "Disabled"}
+                        </span>
+                        {dnssec.nsec3param && (
+                          <span className="px-2 py-0.5 text-[10px] font-mono bg-dark-800 text-dark-300 border border-dark-600 rounded">
+                            NSEC3: {dnssec.nsec3param}
+                          </span>
+                        )}
+                        {dnssec.manageable && dnssec.active && (
+                          <span className="px-2 py-0.5 text-[10px] font-mono bg-dark-800 text-dark-300 border border-dark-600 rounded">
+                            API Rectify: {dnssec.api_rectify ? "ON" : "OFF"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {dnssec.manageable && !dnssec.active && (
+                          <button
+                            type="button"
+                            disabled={updatingDnssec}
+                            onClick={() => setDnssecEnabled(true)}
+                            className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+                          >
+                            {updatingDnssec ? "Enabling..." : "Enable DNSSEC (ECDSA P-256)"}
+                          </button>
+                        )}
+                        {dnssec.manageable && dnssec.active && (
+                          <button
+                            type="button"
+                            disabled={updatingDnssec}
+                            onClick={() =>
+                              setPendingConfirm({
+                                type: "disable-dnssec",
+                                data: selectedZone,
+                                label:
+                                  `Disable DNSSEC and delete signing keys for ${selectedZone.domain}?\n\n` +
+                                  "Remove the DS / DNSKEY record at your domain registrar first and wait for TTL expiry — disabling DNSSEC while DS records remain published causes SERVFAIL for validating resolvers.",
+                              })
+                            }
+                            className="px-3 py-1.5 bg-danger-500/10 text-danger-400 border border-danger-500/20 rounded-lg text-xs font-medium hover:bg-danger-500/20 disabled:opacity-50 transition-colors"
+                          >
+                            {updatingDnssec ? "Disabling..." : "Disable DNSSEC"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowDnssec(false)}
+                          className="text-xs text-dark-300 hover:text-dark-100"
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+
+                    {!dnssec.active ? (
+                      <p className="text-xs text-dark-300">
+                        {dnssec.manageable
+                          ? "DNSSEC is not enabled for this zone. Enabling it creates an ECDSA P-256 (algorithm 13) CSK with RFC 9276 NSEC3 and automatic API rectification, then displays the DS and DNSKEY records to copy to your domain registrar."
+                          : "DNSSEC is not active on this Cloudflare zone. Enable it in the Cloudflare dashboard to generate DS records."}
+                      </p>
+                    ) : dnssec.keys && dnssec.keys.length > 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-xs text-dark-300">
+                          Publish either the DS record (most registrars) or the DNSKEY fields (e.g. DENIC / .de registrars) at your domain registrar to complete the chain of trust.
+                        </p>
+                        {dnssec.keys.map((key) => (
+                          <div key={key.id} className="bg-dark-800 rounded-lg border border-dark-600 p-3 space-y-3">
+                            <div className="flex items-center gap-2 flex-wrap text-xs">
+                              <span className="px-1.5 py-0.5 rounded font-mono uppercase bg-accent-500/15 text-accent-400">
+                                {key.keytype}
+                              </span>
+                              <span className="font-mono text-dark-100">
+                                Flags: {key.flags}
+                              </span>
+                              <span className="font-mono text-dark-200">
+                                Algorithm: {key.algorithm_id ? `${key.algorithm_id} (${key.algorithm})` : key.algorithm}
+                              </span>
+                              {key.key_tag !== undefined && key.key_tag !== null && (
+                                <span className="font-mono text-dark-200">
+                                  Key Tag: {key.key_tag}
+                                </span>
+                              )}
+                            </div>
+
+                            {key.public_key && (
+                              <div>
+                                <div className="flex items-center justify-between mb-1">
+                                  <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                                    Public Key (DNSKEY)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyDnssecText(`pub-${key.id}`, key.public_key)}
+                                    className="text-[11px] text-accent-400 hover:text-accent-300 font-medium"
+                                  >
+                                    {copiedValue === `pub-${key.id}` ? "Copied" : "Copy"}
+                                  </button>
+                                </div>
+                                <code className="block w-full px-2.5 py-1.5 bg-dark-900 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                                  {key.public_key}
+                                </code>
+                              </div>
+                            )}
+
+                            {key.ds.length > 0 && (
+                              <div className="space-y-1.5">
+                                <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                                  DS Records
+                                </span>
+                                {key.ds.map((ds, idx) => (
+                                  <div key={idx} className="flex items-center gap-2">
+                                    <code className="flex-1 px-2.5 py-1.5 bg-dark-900 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                                      {ds}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyDnssecText(`ds-${key.id}-${idx}`, ds)}
+                                      className="shrink-0 px-2.5 py-1.5 bg-dark-700 hover:bg-dark-600 text-dark-200 rounded text-[11px] font-medium"
+                                    >
+                                      {copiedValue === `ds-${key.id}-${idx}` ? "Copied" : "Copy"}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : dnssec.ds_record ? (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                            DS Record
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyDnssecText("cf-ds", dnssec.ds_record || "")}
+                            className="text-[11px] text-accent-400 hover:text-accent-300 font-medium"
+                          >
+                            {copiedValue === "cf-ds" ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <code className="block w-full px-2.5 py-1.5 bg-dark-800 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                          {dnssec.ds_record}
+                        </code>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+
+              {/* PowerDNS Zone Transfers (AXFR / Secondary NS) */}
+              {showTransfers && !isCloudflare && (
+                <div className="px-4 sm:px-5 py-4 border-t border-dark-600">
+                  <div className="bg-dark-900 rounded-lg border border-dark-500 p-4 space-y-4">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                        Zone Transfers (AXFR / Secondary NS) — {selectedZone.domain}
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => setShowTransfers(false)}
+                        className="text-xs text-dark-300 hover:text-dark-100"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <p className="text-xs text-dark-300">
+                      Configure per-zone PowerDNS secondary transfer permissions (<code className="font-mono text-dark-200">ALLOW-AXFR-FROM</code>) and notify targets (<code className="font-mono text-dark-200">ALSO-NOTIFY</code>). Requires <code className="font-mono text-dark-200">disable-axfr=no</code> and <code className="font-mono text-dark-200">primary=yes</code> in <code className="font-mono text-dark-200">pdns.conf</code>.
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-dark-100 mb-1">
+                          Allowed AXFR Sources (ALLOW-AXFR-FROM)
+                        </label>
+                        <textarea
+                          value={axfrText}
+                          onChange={(e) => setAxfrText(e.target.value)}
+                          rows={4}
+                          placeholder={"AUTO-NS\n204.42.254.5\n2001:db8::/32"}
+                          className="w-full px-3 py-2 bg-dark-800 border border-dark-500 rounded-lg text-xs font-mono text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                        />
+                        <p className="text-[11px] text-dark-300 mt-1">
+                          One IPv4/IPv6 address, CIDR range, or <code className="font-mono">AUTO-NS</code> per line.
+                        </p>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-dark-100 mb-1">
+                          Notify Targets (ALSO-NOTIFY)
+                        </label>
+                        <textarea
+                          value={notifyText}
+                          onChange={(e) => setNotifyText(e.target.value)}
+                          rows={4}
+                          placeholder={"204.42.254.5\n[2001:db8::1]:53"}
+                          className="w-full px-3 py-2 bg-dark-800 border border-dark-500 rounded-lg text-xs font-mono text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                        />
+                        <p className="text-[11px] text-dark-300 mt-1">
+                          One secondary IP or <code className="font-mono">IP:port</code> per line (bracket IPv6 as <code className="font-mono">[addr]:port</code>).
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={saveTransfers}
+                        disabled={savingTransfers}
+                        className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+                      >
+                        {savingTransfers ? "Saving..." : "Save Transfer Settings"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={triggerNotify}
+                        disabled={notifyingSecondaries}
+                        className="px-4 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors"
+                      >
+                        {notifyingSecondaries ? "Notifying..." : "Notify Secondaries"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

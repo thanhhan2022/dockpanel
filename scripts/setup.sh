@@ -98,6 +98,39 @@ warn()   { echo -e "  ${YELLOW}⚠${NC} $1";  plog "  [warn] $1"; }
 error()  { echo -e "  ${RED}✗${NC} $1" >&2; plog "  [FAIL] $1"; }
 info()   { echo -e "  ${CYAN}→${NC} $1";    plog "  [..]   $1"; }
 
+# latest_release_tag <owner/repo> — print the newest release tag, or print nothing
+# and return 1. Same shape in setup.sh and update.sh, deliberately (each runs
+# alone, and tests/latest-release-lookup-pin-e2e.sh holds them to one text).
+#
+# The REST API answers 60 requests an hour per unauthenticated IP, and a shared
+# or NATed address spends that quickly. Past it the call is HTTP 403, `curl -f`
+# turns that into an exit status, and under `set -e -o pipefail` a failing
+# pipeline inside `VAR=$(...)` ended the whole script before the "Could not
+# determine latest release" check could run (#232): the operator saw only the
+# step header. So the lookup never aborts the caller, and when the API refuses
+# it asks github.com/<repo>/releases/latest, which redirects to the tag and is
+# not counted against that limit.
+#
+# `|| true`, never `|| tag=""`: `grep -m1` leaves after the first match, curl is
+# then still writing the rest of a ~10 KB body into a closed pipe (exit 23), and
+# pipefail reports that as a failed pipeline even though the tag came out right.
+# A failed lookup is told apart by the empty or malformed tag, not by an exit code.
+latest_release_tag() {
+    local repo="$1" tag="" url=""
+    tag=$(curl --retry 3 --retry-delay 2 -fs "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | grep -m1 '"tag_name"' | cut -d'"' -f4) || true
+    if [[ ! "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]]; then
+        tag=""
+        warn "GitHub API lookup of the latest release failed (rate limit?); asking github.com instead" >&2
+        url=$(curl --retry 3 --retry-delay 2 -fsSL -o /dev/null -w '%{url_effective}' \
+            "https://github.com/${repo}/releases/latest" 2>/dev/null) || url=""
+        tag="${url##*/releases/tag/}"
+        [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]] || tag=""
+    fi
+    [ -n "$tag" ] || return 1
+    printf '%s\n' "$tag"
+}
+
 # ── Spinner-wrapped command runner ───────────────────────────────────────
 # run "Label" cmd [args...] — runs cmd with all output captured to the
 # install log, animating a spinner + live elapsed seconds while it works
@@ -507,7 +540,7 @@ configure_selinux() {
        && command -v semodule &> /dev/null; then
         if (
             se_tmp=$(mktemp -d) || exit 1
-            trap 'rm -rf "$se_tmp"' EXIT
+            trap 'rm -rf "${se_tmp:?}"' EXIT
             cat > "$se_tmp/dockpanel-agent.te" << 'SELINUX_TE'
 module dockpanel-agent 1.0;
 
@@ -619,22 +652,29 @@ detect_os() {
         *) error "Unsupported architecture: $ARCH"; exit 1 ;;
     esac
 
-    # Check for swap on low-memory systems (Rust compilation needs ~1.5GB RAM)
+    # Memory for a source build. Measured 2026-11-24 on a 4 GB box with no swap:
+    # rustc (API crate, LTO) peaked at 3.3 GB RSS, was OOM-killed and hung the
+    # whole machine for minutes. So RAM + swap must reach 4 GB, not just "RAM
+    # above 1.5 GB". The swap file covers the gap (at least 1 GB) and lasts
+    # only until the next reboot (no fstab entry).
     if [ "$INSTALL_FROM_RELEASE" != "1" ]; then
         local total_mem
         total_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "0")
         local swap_total
         swap_total=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "0")
 
-        if [ "$total_mem" -lt 1500 ] && [ "$swap_total" -lt 512 ]; then
-            warn "Low memory detected (${total_mem}MB RAM, ${swap_total}MB swap)"
-            warn "Rust compilation may fail. Creating 2GB swap file..."
+        local swap_mb=$(( 4096 - total_mem - swap_total ))
+
+        if [ "$total_mem" -gt 0 ] && [ "$swap_mb" -gt 0 ]; then
+            [ "$swap_mb" -lt 1024 ] && swap_mb=1024
+            warn "Low memory for a source build (${total_mem}MB RAM, ${swap_total}MB swap; rustc needs ~3.3GB)"
+            warn "Creating a ${swap_mb}MB swap file until the next reboot..."
             if [ ! -f /swapfile ]; then
-                dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+                dd if=/dev/zero of=/swapfile bs=1M count="$swap_mb" status=none
                 chmod 600 /swapfile
                 mkswap /swapfile > /dev/null 2>&1
                 swapon /swapfile
-                log "Temporary 2GB swap file created"
+                log "Temporary ${swap_mb}MB swap file created"
             else
                 log "Swap file already exists"
             fi
@@ -684,16 +724,22 @@ install_dependencies() {
     # the database backup job was never installed and the panel's Cron page answered
     # 502 "`crontab -l` failed to run: No such file or directory" (measured on a
     # throwaway Debian 13 VPS, 2026-11-28).
-    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron"
+    # `rsync` moves the files of a control-panel import and of a staging copy. A
+    # Debian 13 cloud image ships without it, so both failed on a fresh box with
+    # "rsync failed: No such file or directory" and the site folder stayed empty.
+    # `python3-venv` (Debian family) is what lets a Python site make the venv it
+    # runs from: without it `python3 -m venv` stops at "ensurepip is not
+    # available". The RHEL family's python3 carries it already.
+    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3, rsync"
     if [ "$PKG_MGR" = "apt" ]; then
         # gnupg + lsb-release only exist/matter on Debian-based
-        run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release)" \
-            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron
+        run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release, python3-venv)" \
+            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3 rsync python3-venv
         systemctl enable --now cron >/dev/null 2>&1 || true
     else
         # RHEL-family names the ssh client package openssh-clients (plural), and cron cronie.
         run "Installing base packages (${BASE_PKGS})" \
-            pkg_install curl openssl ca-certificates openssh-clients cronie
+            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite rsync
         systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 
@@ -845,6 +891,13 @@ install_node() {
 
     if command -v node &> /dev/null; then
         log "Node.js already installed: $(node --version)"
+        # The frontend build (Vite 8) needs Node ^20.19 or >=22.12; an older one
+        # dies mid-build with a syntax error. Refuse now, with the reason.
+        if ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit((a===20&&b>=19)||(a===22&&b>=12)||a>22?0:1)' 2>/dev/null; then
+            error "Node.js $(node --version) is too old to build the frontend: need 20.19+ (or 22.12+)."
+            error "Upgrade Node.js and re-run, or install from a release (no Node needed)."
+            exit 1
+        fi
     else
         # `set -o pipefail` inside the wrapper is load-bearing: without it a
         # failed nodesource curl pipes nothing into `bash -` (which exits 0),
@@ -1206,12 +1259,12 @@ download_binaries() {
         esac
         log "Pinned release: $RELEASE_TAG (DOCKPANEL_VERSION)"
     else
-        RELEASE_TAG=$(curl --retry 3 --retry-delay 2 -sf "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" | grep '"tag_name"' | head -1 | cut -d'"' -f4)
-        log "Latest release: $RELEASE_TAG"
+        RELEASE_TAG=$(latest_release_tag "$GITHUB_REPO") || RELEASE_TAG=""
+        [ -z "$RELEASE_TAG" ] || log "Latest release: $RELEASE_TAG"
     fi
 
     if [ -z "$RELEASE_TAG" ]; then
-        error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases"
+        error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases, or pin one: DOCKPANEL_VERSION=vX.Y.Z"
         exit 1
     fi
     INSTALLED_VERSION="$RELEASE_TAG"
@@ -1309,6 +1362,14 @@ build_binaries() {
         log "Installing Rust toolchain..."
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y > /dev/null 2>&1
         CARGO_CMD="$HOME/.cargo/bin/cargo"
+    fi
+    # The agent's dependencies (sysinfo 0.40) need rustc 1.95+; an older distro
+    # toolchain dies mid-build. Refuse now, with the reason.
+    rustc_ver=$("$(dirname "$(command -v "$CARGO_CMD" 2>/dev/null || echo "$CARGO_CMD")")/rustc" --version 2>/dev/null | cut -d' ' -f2)
+    if [ -z "$rustc_ver" ] || [ "$(printf '1.95.0\n%s\n' "${rustc_ver%%-*}" | sort -V | head -n1)" != "1.95.0" ]; then
+        error "Rust ${rustc_ver:-none} is too old to build DockPanel: need 1.95+ (rustc)."
+        error "Run 'rustup update stable' and re-run, or install from a release (no Rust needed)."
+        exit 1
     fi
 
     # Stop running services so cp can overwrite their binaries (see note in
@@ -2335,7 +2396,7 @@ if ! gunzip -c "$OUT" | tail -20 | grep -c 'PostgreSQL database dump complete' >
 fi
 # Keep last 7 days — only ever reached once today's backup is known good, so a
 # bad run can never evict a good one.
-find "$BACKUP_DIR" -name "*.sql.gz" -mtime +7 -delete
+find "${BACKUP_DIR:?}" -name "*.sql.gz" -mtime +7 -delete
 BKEOF
     chmod +x "$BACKUP_SCRIPT"
 

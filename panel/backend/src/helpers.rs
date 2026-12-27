@@ -48,6 +48,46 @@ pub async fn site_domain_for_caller(
         .ok_or_else(|| crate::error::err(axum::http::StatusCode::NOT_FOUND, "Site not found"))
 }
 
+/// An open critical/major incident opened by one of THIS site's own monitors.
+///
+/// Deploys are refused while it lasts. This used to count every open critical/major
+/// incident in the panel, with no user or site in the query, so one tenant's monitor
+/// going down stopped every other tenant's deploys. A manual incident has no monitor and
+/// so no site: it is shown on the status page and does not gate a deploy. A failed read
+/// does not block: the gate is a courtesy, not a security control.
+pub async fn site_has_open_incident(db: &sqlx::PgPool, site_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM managed_incidents i \
+         JOIN monitors m ON m.id = i.monitor_id \
+         WHERE m.site_id = $1 \
+         AND i.status NOT IN ('resolved', 'postmortem') \
+         AND i.severity IN ('critical', 'major'))",
+    )
+    .bind(site_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
+/// The same gate for a git deploy, which has no site row, only a `domain`: an open
+/// critical/major incident of a monitor of the SAME owner whose URL names that host
+/// (scheme, port and path ignored, case ignored). No domain means nothing to match.
+pub async fn git_deploy_has_open_incident(db: &sqlx::PgPool, git_deploy_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM git_deploys d \
+         JOIN monitors m ON m.user_id = d.user_id \
+         JOIN managed_incidents i ON i.monitor_id = m.id \
+         WHERE d.id = $1 AND d.domain IS NOT NULL \
+         AND lower(split_part(split_part(split_part(m.url, '://', 2), '/', 1), ':', 1)) = lower(d.domain) \
+         AND i.status NOT IN ('resolved', 'postmortem') \
+         AND i.severity IN ('critical', 'major'))",
+    )
+    .bind(git_deploy_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
 /// Resolve a site the caller may act on, AND the agent for the host it actually runs on.
 ///
 /// "Which server did the caller select" and "which server is this site on" are different
@@ -368,6 +408,30 @@ pub fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// Tell the reverse proxy in front of the panel not to hold an event stream back.
+///
+/// nginx buffers a proxied response until its buffer fills or the upstream closes it,
+/// and a Server-Sent-Events stream does neither while it is live. Measured on a real
+/// box (2026-12-18): a service install's log reached the browser at +31 s through the
+/// panel's nginx, which is when the log's 30 s tail ended and the stream closed, against
+/// +1 s when read from the API directly. The Settings card sat on "Provisioning..." the
+/// whole time. `X-Accel-Buffering: no` is the per-response switch nginx honours, so
+/// every handler that streams events gets it from this one layer and a new one cannot
+/// forget it.
+pub async fn unbuffered_event_streams(mut res: axum::response::Response) -> axum::response::Response {
+    let is_stream = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+    if is_stream {
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-accel-buffering"),
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
+    res
 }
 
 #[cfg(test)]
@@ -740,7 +804,7 @@ fn v6_is_internal(v6: std::net::Ipv6Addr) -> bool {
 
 /// True if an IP is one an SSRF guard must reject (loopback / private / link-local /
 /// ULA / CGNAT / IPv4-mapped-internal / unspecified).
-fn ip_is_internal(ip: std::net::IpAddr) -> bool {
+pub fn ip_is_internal(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4_is_internal(v4),
         std::net::IpAddr::V6(v6) => v6_is_internal(v6),
@@ -2266,5 +2330,46 @@ mod html_escape_tests {
             super::html_escape("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
         );
+    }
+}
+
+#[cfg(test)]
+mod event_stream_tests {
+    use super::unbuffered_event_streams;
+    use axum::{body::Body, http::Request, response::sse::{Event, Sse}, routing::get, Router};
+    use std::convert::Infallible;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        use axum::response::IntoResponse;
+        // One fallback serves both answers, so the test needs no route table of its own.
+        Router::new()
+            .fallback(get(|req: Request<Body>| async move {
+                if req.uri().path() == "/stream" {
+                    Sse::new(futures::stream::iter([Ok::<_, Infallible>(Event::default().data("x"))]))
+                        .into_response()
+                } else {
+                    axum::Json(serde_json::json!({ "ok": true })).into_response()
+                }
+            }))
+            .layer(axum::middleware::map_response(unbuffered_event_streams))
+    }
+
+    async fn header_of(path: &str) -> Option<String> {
+        let res = app()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        res.headers().get("x-accel-buffering").map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_tells_nginx_not_to_buffer_it() {
+        assert_eq!(header_of("/stream").await.as_deref(), Some("no"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_response_is_left_alone() {
+        assert_eq!(header_of("/json").await, None);
     }
 }

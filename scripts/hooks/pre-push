@@ -241,13 +241,12 @@ done
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 if command -v cargo-audit >/dev/null 2>&1; then
   # The four crates have separate Cargo.lock files — none is redundant.
-  # `-n` uses the cached RustSec DB (fast + offline-safe); fall back to a
-  # fetching run when the DB has never been cloned.
-  NOFETCH="-n"
-  [ -d "$HOME/.cargo/advisory-db" ] || NOFETCH=""
+  # Always fetch the RustSec DB, as CI does: with a cached DB (`-n`) the hook
+  # passes a tree that CI fails on an advisory published since the last fetch.
+  # An unreachable DB only warns (below).
   for CRATE in panel/agent panel/backend panel/cli panel/mcp; do
     [ -f "$CRATE/Cargo.lock" ] || continue
-    OUT=$( (cd "$CRATE" && cargo audit $NOFETCH) 2>&1 )
+    OUT=$( (cd "$CRATE" && cargo audit) 2>&1 )
     if [ $? -eq 0 ]; then
       echo -e "${GREEN}cargo audit clean: ${CRATE}${NC}"
     elif echo "$OUT" | grep -ciE "couldn't fetch|failed to fetch|network|could not resolve" >/dev/null; then
@@ -261,6 +260,18 @@ if command -v cargo-audit >/dev/null 2>&1; then
 else
   echo -e "${YELLOW}WARNING: cargo-audit not installed — Rust advisories NOT checked${NC}"
   echo -e "${YELLOW}  → cargo install cargo-audit${NC}"
+fi
+
+# Regression pins — BLOCKING. CI runs them on every push; run them here first.
+# A tree with pins but no runner fails closed.
+ROOT="$(git rev-parse --show-toplevel)"
+if compgen -G "$ROOT/tests/*-pin-e2e.sh" >/dev/null; then
+  echo ""
+  echo "=== Regression pins ==="
+  if ! bash "$ROOT/scripts/run-pins.sh"; then
+    echo -e "${RED}BLOCKED: regression pins failed${NC}"
+    FOUND=1
+  fi
 fi
 
 if [ "$FOUND" -eq 1 ]; then

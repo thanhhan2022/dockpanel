@@ -52,11 +52,9 @@ cf-pages-api deploy dockpanel-docs docs/book
 echo "== deploy: website =="
 cf-pages-api deploy dockpanel website/client/dist
 
-# Ask ONLY for the page until it names this build's files. Asking for a new asset
-# before the domain has switched gets the SPA page back with status 200, and the
-# edge then keeps that page under the asset's URL as an immutable file.
-# This wait narrows the window but does not close it (seen again after the page had
-# switched): check new assets on the deployment's own *.pages.dev URL instead.
+# Ask ONLY for the page until it names this build's files: a missing asset answers
+# 404 (no-store), so asking early only fails. Check new assets once the page has
+# switched, or on the deployment's own *.pages.dev URL.
 echo "== wait: dockpanel.dev serves this build =="
 want="$(grep -o 'assets/index-[^"]*' website/client/dist/index.html | sort)"
 [ -n "$want" ] || { echo "no asset names in the built index.html" >&2; exit 1; }
@@ -67,5 +65,21 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 [ "$got" = "$want" ] || { echo "TIMEOUT: deployed, but dockpanel.dev still does not name this build's files" >&2; exit 3; }
+
+# The docs are a separate Pages project and propagate on their own clock: the
+# website being live says nothing about them (v2.262.0: dp-push read the old
+# stamp seconds after this script reported success).
+echo "== wait: docs.dockpanel.dev serves this build =="
+stamp() { grep -om1 'Reflects v[0-9]*\.[0-9]*\.[0-9]*' || true; }
+want_doc="$(stamp < docs/testing.md)"
+[ -n "$want_doc" ] || { echo "no 'Reflects vX.Y.Z' stamp in docs/testing.md" >&2; exit 1; }
+got_doc=""
+for _ in $(seq 1 60); do
+  page="$(curl -fsSL -m 10 https://docs.dockpanel.dev/testing.html || true)"
+  got_doc="$(stamp <<<"$page")"
+  [ "$got_doc" = "$want_doc" ] && break
+  sleep 5
+done
+[ "$got_doc" = "$want_doc" ] || { echo "TIMEOUT: deployed, but docs.dockpanel.dev still says '${got_doc:-unreadable}', not '$want_doc'" >&2; exit 3; }
 
 echo "Both sites deployed. Check Live Surfaces before pushing the release."

@@ -1535,14 +1535,8 @@ pub async fn deploy(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     require_admin(&claims.role)?;
 
-    // Check for active critical/major incidents — block deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of a monitor on this deploy's domain blocks the deploy
+    if crate::helpers::git_deploy_has_open_incident(&state.db, id).await {
         return Err(err(StatusCode::CONFLICT,
             "Deploy blocked: active critical/major incident in progress. Resolve the incident first."));
     }
@@ -1848,6 +1842,17 @@ pub async fn rollback(
     .map_err(|e| internal_error("rollback", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "History entry not found"))?;
 
+    // Refused before anything is touched. The history lists every attempt, and
+    // the UI offered Rollback on all of them: a failed build has no image
+    // (`image_tag` is '') and a compose deploy records the literal 'compose'.
+    // The agent rejects both tags, but only AFTER the lock below had flipped the
+    // row to 'building' — so pressing Rollback on a failed entry ended with a
+    // healthy, running deployment marked 'failed', a failed history row and a
+    // critical notification for a container that never stopped.
+    if let Some(why) = rollback_refusal(&hist.status, &hist.image_tag) {
+        return Err(err(StatusCode::BAD_REQUEST, why));
+    }
+
     // The host comes from the row, not from the caller's server switcher — see
     // `remove()`. Rollback carries its own edge: `hist.image_tag` names an image
     // built on THIS deployment's server and present in that daemon's local store,
@@ -2076,6 +2081,26 @@ pub async fn rollback(
     }))))
 }
 
+/// Why a history entry cannot be rolled back to, or `None` when it can. Only a
+/// successful build that left an image of its own behind is a target: the agent
+/// accepts nothing but `dockpanel-git-*` tags.
+fn rollback_refusal(status: &str, image_tag: &str) -> Option<&'static str> {
+    if status != "success" {
+        return Some("Only a successful deployment can be rolled back to");
+    }
+    if !image_tag.starts_with("dockpanel-git-") || image_tag.contains('/') {
+        return Some("This deployment has no image to roll back to (Docker Compose deployments are redeployed, not rolled back)");
+    }
+    None
+}
+
+/// The newest candidate (rows newest first) the auto-rollback can redeploy.
+fn auto_rollback_target(candidates: Vec<(String, String)>) -> Option<(String, String)> {
+    candidates
+        .into_iter()
+        .find(|(image_tag, _)| rollback_refusal("success", image_tag).is_none())
+}
+
 /// POST /api/git-deploys/{id}/keygen — Generate SSH deploy key.
 pub async fn keygen(
     State(state): State<AppState>,
@@ -2297,6 +2322,28 @@ pub async fn container_logs(
     Ok(Json(result))
 }
 
+/// Why a webhook delivery is not a branch push and must not deploy, or `None`.
+fn delivery_is_not_a_branch_push(headers: &HeaderMap, payload: &serde_json::Value) -> Option<String> {
+    for (header, push_values) in [
+        ("x-github-event", &["push"][..]),
+        ("x-gitea-event", &["push"][..]),
+        ("x-gogs-event", &["push"][..]),
+        ("x-gitlab-event", &["Push Hook"][..]),
+    ] {
+        if let Some(ev) = headers.get(header).and_then(|v| v.to_str().ok()) {
+            if !push_values.contains(&ev) {
+                return Some(format!("Ignored: a '{ev}' event is not a branch push"));
+            }
+        }
+    }
+    match payload.get("ref").and_then(|r| r.as_str()) {
+        Some(r) if !r.starts_with("refs/heads/") => {
+            Some(format!("Ignored: '{r}' is not a branch"))
+        }
+        _ => None,
+    }
+}
+
 /// POST /api/webhooks/git/{id}/{secret} — Webhook endpoint (no auth).
 pub async fn webhook(
     State(state): State<AppState>,
@@ -2371,14 +2418,8 @@ pub async fn webhook(
         return Err(err(StatusCode::BAD_REQUEST, "Auto-deploy is not enabled for this project"));
     }
 
-    // Check for active critical/major incidents — skip webhook deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of a monitor on this deploy's domain skips the webhook deploy
+    if crate::helpers::git_deploy_has_open_incident(&state.db, id).await {
         tracing::warn!("Deploy blocked for {}: active incident in progress", config.name);
         return Ok(Json(serde_json::json!({ "ok": false, "message": "Deploy skipped: active incident" })));
     }
@@ -2389,6 +2430,16 @@ pub async fn webhook(
         .and_then(|r| r.as_str())
         .and_then(|r| r.strip_prefix("refs/heads/"))
         .unwrap_or("");
+
+    // Not every delivery is a branch push. GitHub sends a `ping` the moment a
+    // webhook is created, a tag push arrives as `ref: refs/tags/..`, and a hook
+    // set to "send me everything" delivers issues, releases and the rest. None
+    // carries `refs/heads/..`, so `push_branch` came out empty and all of them fell
+    // through to a production deploy of the configured branch. A bare POST with no
+    // event header and no `ref` (a curl from a CI script) still deploys.
+    if let Some(why) = delivery_is_not_a_branch_push(&headers, &payload) {
+        return Ok(Json(serde_json::json!({ "ok": false, "message": why })));
+    }
 
     // Resolve the agent for the server this deployment lives on.
     //
@@ -2673,6 +2724,7 @@ fn spawn_deploy_task(
                 }
 
                 tracing::error!("Git deploy clone failed: {deploy_name}: {e}");
+                report_deploy_failure(&db, &config, user_id, "unknown", effective_mode, &format!("Clone failed: {e}")).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -2707,6 +2759,7 @@ fn spawn_deploy_task(
                     Some(reason.clone()),
                 );
                 tracing::warn!("Git deploy {deploy_name}: compose refused: {reason}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &reason).await;
                 record_failed_history(
                     &db,
                     git_deploy_id,
@@ -2771,6 +2824,7 @@ fn spawn_deploy_task(
                 }
                 Err(e) => {
                     emit("compose", "Docker Compose deploy failed", "error", Some(format!("{e}")));
+                    report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Compose failed: {e}")).await;
                     emit("complete", "Deploy failed", "error", None);
                     let duration_ms = started.elapsed().as_millis() as i32;
                     if let Err(db_err) = sqlx::query("INSERT INTO git_deploy_history (git_deploy_id, commit_hash, commit_message, image_tag, status, output, triggered_by, duration_ms) VALUES ($1, $2, $3, '', 'failed', $4, $5, $6)")
@@ -2821,6 +2875,7 @@ fn spawn_deploy_task(
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
                 tracing::error!("Git deploy refused: {deploy_name}: {msg}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -2887,6 +2942,7 @@ fn spawn_deploy_task(
                     }
                     Err(e) => {
                         emit("detect", "No Dockerfile and auto-detect failed", "error", Some(format!("{e}")));
+                        report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Auto-detect failed: {e}")).await;
                         emit("complete", "Deploy failed", "error", None);
                         let duration_ms = started.elapsed().as_millis() as i32;
                         if let Err(db_err) = sqlx::query("INSERT INTO git_deploy_history (git_deploy_id, commit_hash, commit_message, image_tag, status, output, triggered_by, duration_ms) VALUES ($1, $2, $3, '', 'failed', $4, $5, $6)")
@@ -2960,6 +3016,7 @@ fn spawn_deploy_task(
                 }
 
                 tracing::error!("Git deploy build failed: {deploy_name}: {e}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Build failed: {e}")).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -2995,6 +3052,7 @@ fn spawn_deploy_task(
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
                 tracing::error!("Git deploy refused: {deploy_name}: {msg}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -3237,17 +3295,20 @@ fn spawn_deploy_task(
                                     let container_name = format!("dockpanel-git-{monitor_config_name}");
                                     tracing::warn!("Auto-rollback: container {container_name} may have crashed, checking...");
 
-                                    // Get last successful deploy before this one
-                                    let prev: Option<(String, String)> = sqlx::query_as(
+                                    // Last successful deploy before this one that left an image
+                                    // to go back to. A compose deploy ('compose') or a row with no
+                                    // tag is not one: the agent accepts only `dockpanel-git-*`.
+                                    let candidates: Vec<(String, String)> = sqlx::query_as(
                                         "SELECT image_tag, commit_hash FROM git_deploy_history \
                                          WHERE git_deploy_id = $1 AND status = 'success' AND image_tag != $2 \
-                                         ORDER BY created_at DESC LIMIT 1"
+                                         ORDER BY created_at DESC LIMIT 50"
                                     )
                                     .bind(monitor_gd_id)
                                     .bind(&monitor_image)
-                                    .fetch_optional(&monitor_db)
+                                    .fetch_all(&monitor_db)
                                     .await
-                                    .unwrap_or_else(|e| { tracing::warn!("Failed to fetch previous deploy for rollback: {e}"); None });
+                                    .unwrap_or_else(|e| { tracing::warn!("Failed to fetch previous deploy for rollback: {e}"); Vec::new() });
+                                    let prev = auto_rollback_target(candidates);
 
                                     if let Some((prev_image, prev_commit)) = prev {
                                         tracing::warn!("Auto-rollback: rolling back {monitor_name} to {prev_image}");
@@ -3320,7 +3381,13 @@ fn spawn_deploy_task(
                                             notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Auto-rollback: {}", monitor_name), "Deploy failed, rolled back to previous version", "warning", "deploy", Some("/git-deploys")).await;
 
                                             tracing::info!("Auto-rollback complete: {monitor_name} → {prev_image}");
+                                        } else {
+                                            tracing::error!("Auto-rollback of {monitor_name} to {prev_image} failed");
+                                            notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Auto-rollback failed: {}", monitor_name), "The container crashed and rolling back to the previous image failed. The site may be down.", "critical", "deploy", Some("/git-deploys")).await;
                                         }
+                                    } else {
+                                        tracing::warn!("Auto-rollback: {monitor_name} crashed and has no earlier image to go back to");
+                                        notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Container crashed: {}", monitor_name), "The container is down and there is no earlier image to roll back to.", "critical", "deploy", Some("/git-deploys")).await;
                                     }
                                     return; // Stop monitoring after rollback
                                 }
@@ -3367,51 +3434,7 @@ fn spawn_deploy_task(
                     Some("git_deploy"), Some(&deploy_name), Some(&commit_hash), Some("failed"), None,
                 ).await;
 
-                // Panel notification
-                notifications::notify_panel(&db, Some(user_id), &format!("Deploy failed: {}", deploy_name), &format!("{e}"), "critical", "deploy", Some("/git-deploys")).await;
-
-                // GitHub commit status — failure
-                if let Some(ref gh_token) = config.github_token {
-                    if !gh_token.is_empty() && commit_hash != "unknown" {
-                        let token = gh_token.clone();
-                        let repo_url = config.repo_url.clone();
-                        let sha = commit_hash.clone();
-                        let target = config
-                            .domain
-                            .as_deref()
-                            .map(|d| deploy_url(d, effective_mode));
-                        tokio::spawn(async move {
-                            set_github_status(&token, &repo_url, &sha, "failure", target).await;
-                        });
-                    }
-                }
-
-                // Deploy failure notification
-                {
-                    let notify_db = db.clone();
-                    let notify_name = deploy_name.clone();
-                    let notify_commit = commit_hash.clone();
-                    let notify_user = user_id;
-                    let notify_err = format!("{e}");
-                    tokio::spawn(async move {
-                        if let Some(channels) = crate::services::notifications::get_user_channels(&notify_db, notify_user, None).await {
-                            let subject = format!("Deploy FAILED: {notify_name}");
-                            let message = format!("Git deploy '{notify_name}' failed (commit: {notify_commit}): {notify_err}");
-                            let html = format!(
-                                "<div style=\"font-family:sans-serif\"><h2 style=\"color:#ef4444\">Deploy Failed</h2>\
-                                 <p><strong>{notify_name}</strong> deployment failed.</p>\
-                                 <p>Commit: <code>{notify_commit}</code></p>\
-                                 <p>Error: {notify_err}</p>\
-                                 <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
-                                chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
-                                notify_name = crate::helpers::html_escape(&notify_name),
-                                notify_commit = crate::helpers::html_escape(&notify_commit),
-                                notify_err = crate::helpers::html_escape(&notify_err),
-                            );
-                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
-                        }
-                    });
-                }
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("{e}")).await;
             }
         }
 
@@ -3463,7 +3486,7 @@ fn compose_teardown_body(id: Uuid, domain: Option<&str>) -> serde_json::Value {
 /// The agent's answer when no container carries the stack id: a deploy that never
 /// ran (or never was) compose. Matched on the agent's own wording AND the 404, so
 /// an agent too old to have the route (also a 404) still counts as a failure.
-fn is_no_stack_containers(e: &crate::services::agent::AgentError) -> bool {
+pub(crate) fn is_no_stack_containers(e: &crate::services::agent::AgentError) -> bool {
     matches!(e, crate::services::agent::AgentError::Status(404, m) if m.contains("No containers found for this stack"))
 }
 
@@ -3766,14 +3789,8 @@ pub async fn trigger_deploy_task(
     user_id: Uuid,
     triggered_by: String,
 ) {
-    // Check for active critical/major incidents — skip scheduled deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of a monitor on this deploy's domain skips the scheduled deploy
+    if crate::helpers::git_deploy_has_open_incident(&db, git_deploy_id).await {
         tracing::warn!("Scheduled deploy blocked for {git_deploy_id}: active incident in progress");
         return;
     }
@@ -3879,6 +3896,7 @@ pub async fn trigger_deploy_task(
         ),
         Err(e) => {
             tracing::error!("Scheduled deploy clone failed: {}: {e}", config.name);
+            report_deploy_failure(&db, &config, user_id, "unknown", effective_mode, &format!("Clone failed: {e}")).await;
             record_failed_history(&db, git_deploy_id, "unknown", "", &format!("Clone failed: {e}"), &triggered_by).await;
             if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                 .bind(git_deploy_id).execute(&db).await
@@ -3900,6 +3918,7 @@ pub async fn trigger_deploy_task(
                 compose_deploy_refusal(&db, &agent, config.server_id, config.user_id, yaml).await
             {
                 tracing::warn!("Git deploy {git_deploy_id}: compose refused: {reason}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &reason).await;
                 record_failed_history(
                     &db,
                     git_deploy_id,
@@ -3955,6 +3974,7 @@ pub async fn trigger_deploy_task(
                 }
                 Err(e) => {
                     tracing::error!("Compose deploy failed ({}): {}: {e}", triggered_by, config.name);
+                    report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Compose failed: {e}")).await;
                     record_failed_history(&db, git_deploy_id, &commit_hash, &commit_message, &format!("Compose failed: {e}"), &triggered_by).await;
                     if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                         .bind(git_deploy_id).execute(&db).await
@@ -3986,6 +4006,7 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
             tracing::error!("Scheduled deploy refused ({}): {}: {msg}", triggered_by, config.name);
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
             return;
         }
     }
@@ -4021,6 +4042,7 @@ pub async fn trigger_deploy_task(
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("Auto-detect failed ({}): {}: {e}", triggered_by, config.name);
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Auto-detect failed: {e}")).await;
                 record_failed_history(&db, git_deploy_id, &commit_hash, &commit_message, &format!("Auto-detect failed: {e}"), &triggered_by).await;
                 if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                     .bind(git_deploy_id).execute(&db).await
@@ -4067,12 +4089,7 @@ pub async fn trigger_deploy_task(
                 {
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
-                if let Some(ref gh_token) = config.github_token {
-                    if !gh_token.is_empty() && commit_hash != "unknown" {
-                        set_github_status(gh_token, &config.repo_url, &commit_hash, "failure",
-                            config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
-                    }
-                }
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Build failed: {e}")).await;
                 return;
             }
         }
@@ -4093,6 +4110,7 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
             tracing::error!("Scheduled deploy refused ({}): {}: {msg}", triggered_by, config.name);
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
             return;
         }
     }
@@ -4222,15 +4240,57 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
 
-            if let Some(ref gh_token) = config.github_token {
-                if !gh_token.is_empty() && commit_hash != "unknown" {
-                    set_github_status(gh_token, &config.repo_url, &commit_hash, "failure",
-                            config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
-                }
-            }
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Deploy failed: {e}")).await;
 
             tracing::error!("Deploy failed ({}): {}: {e}", triggered_by, config.name);
         }
+    }
+}
+
+/// Everything a failed deploy owes the outside world, in one place.
+///
+/// Both deploy tasks post a GitHub `pending` status on `HEAD` when they start, but
+/// only the very last step (the container swap) ever cleared it, and only the manual
+/// path told the operator: a clone, compose, auto-detect or BUILD failure left the
+/// commit on "Deploying..." forever and raised no notification at all, on the one
+/// failure a push-to-deploy user sees most. Every failure path now ends here.
+/// When the clone itself failed there is no commit, so `HEAD` (where `pending` went)
+/// is the ref that gets cleared.
+async fn report_deploy_failure(
+    db: &sqlx::PgPool,
+    config: &GitDeploy,
+    user_id: Uuid,
+    commit_hash: &str,
+    effective_mode: &str,
+    err: &str,
+) {
+    if let Some(ref gh_token) = config.github_token {
+        if !gh_token.is_empty() {
+            let sha = if commit_hash.is_empty() || commit_hash == "unknown" { "HEAD" } else { commit_hash };
+            set_github_status(gh_token, &config.repo_url, sha, "failure",
+                config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
+        }
+    }
+
+    notifications::notify_panel(db, Some(user_id), &format!("Deploy failed: {}", config.name), err,
+        "critical", "deploy", Some("/git-deploys")).await;
+
+    if let Some(channels) = notifications::get_user_channels(db, user_id, None).await {
+        let name = &config.name;
+        let subject = format!("Deploy FAILED: {name}");
+        let message = format!("Git deploy '{name}' failed (commit: {commit_hash}): {err}");
+        let html = format!(
+            "<div style=\"font-family:sans-serif\"><h2 style=\"color:#ef4444\">Deploy Failed</h2>\
+             <p><strong>{notify_name}</strong> deployment failed.</p>\
+             <p>Commit: <code>{notify_commit}</code></p>\
+             <p>Error: {notify_err}</p>\
+             <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+            notify_name = crate::helpers::html_escape(name),
+            notify_commit = crate::helpers::html_escape(commit_hash),
+            notify_err = crate::helpers::html_escape(err),
+        );
+        notifications::send_notification(db, &channels, &subject, &message, &html, None).await;
     }
 }
 
@@ -4273,13 +4333,24 @@ async fn handle_preview_deploy(
     }
 
     // Allocate preview port (scoped to this server via git_deploys)
-    let used_ports: Vec<(i32,)> = sqlx::query_as(
+    // A failed read is NOT "no port is taken": it used to fall back to an empty set,
+    // so the preview was handed 8000 whether or not another preview already held it.
+    let used_ports: Vec<(i32,)> = match sqlx::query_as(
         "SELECT gp.host_port FROM git_previews gp \
          JOIN git_deploys gd ON gd.id = gp.git_deploy_id \
          WHERE gd.server_id = $1"
     )
     .bind(config.server_id)
-    .fetch_all(&state.db).await.unwrap_or_default();
+    .fetch_all(&state.db).await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("Failed to read the preview ports in use for branch '{branch}': {e}");
+            return Err(
+                "the preview ports in use could not be read, so this push was not taken up — retry the push".to_string(),
+            );
+        }
+    };
     let used: std::collections::HashSet<i32> = used_ports.into_iter().map(|(p,)| p).collect();
     let port = match (8000..=8999).find(|p| !used.contains(p)) {
         Some(p) => p,
@@ -4303,7 +4374,11 @@ async fn handle_preview_deploy(
     // space. The upsert below overwrites that name, so unless it is torn down
     // first the container, its port, its vhost and its checkout are orphaned
     // with nothing left in the database pointing at them.
-    let previous: Option<(String, Option<String>, i32)> = sqlx::query_as(
+    //
+    // A failed read is not "there was no predecessor": treating it so skips the
+    // teardown and lets the upsert overwrite the name, which is the orphaning this
+    // block exists to prevent.
+    let previous: Option<(String, Option<String>, i32)> = match sqlx::query_as(
         "SELECT container_name, domain, host_port FROM git_previews \
          WHERE git_deploy_id = $1 AND branch = $2",
     )
@@ -4311,7 +4386,15 @@ async fn handle_preview_deploy(
     .bind(branch)
     .fetch_optional(&state.db)
     .await
-    .unwrap_or(None);
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!("Failed to read the existing preview row for branch '{branch}': {e}");
+            return Err(
+                "the existing preview could not be read, so this push was not taken up — retry the push".to_string(),
+            );
+        }
+    };
     if let Some((prev_name, prev_domain, prev_port)) = previous {
         if prev_name != container_name {
             tracing::info!(
@@ -4374,7 +4457,13 @@ async fn handle_preview_deploy(
                 crate::services::domain_claim::Holder::GitDeploy(config.id),
             )
             .await
-            .unwrap_or(None)
+            .unwrap_or_else(|e| {
+                // Fail closed: an occupancy check that could not run is not proof
+                // the name is free, and the cost of a wrong "free" is a vhost
+                // repointed at a branch build. The preview deploys without a domain.
+                tracing::warn!("Preview domain check failed for {candidate}: {}", api_error_message(e));
+                Some(crate::services::domain_claim::Occupant::Site)
+            })
         };
         if taken.is_some() {
             tracing::warn!(
@@ -5061,7 +5150,7 @@ pub async fn reject_deploy(
 mod tests {
     use super::{
         compose_deploy_body, compose_teardown_body, is_no_stack_containers, DeployBody, blank_to_none, build_deploy_body, env_object, is_valid_cron,
-        mask_repo_credentials, preview_cleanup_target, strip_container_prefix,
+        mask_repo_credentials, preview_cleanup_target, rollback_refusal, auto_rollback_target, strip_container_prefix, delivery_is_not_a_branch_push,
     };
 
     #[test]
@@ -5386,6 +5475,49 @@ mod tests {
     fn a_non_object_env_column_yields_an_empty_map() {
         assert_eq!(env_object(&serde_json::Value::Null), serde_json::json!({}));
         assert_eq!(env_object(&serde_json::json!("oops")), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_ping_or_a_tag_push_never_deploys_but_a_bare_post_does() {
+        use axum::http::HeaderMap;
+        let hdr = |k: &'static str, v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(k, v.parse().unwrap());
+            h
+        };
+        let none = HeaderMap::new();
+        let branch = serde_json::json!({ "ref": "refs/heads/main" });
+        assert!(delivery_is_not_a_branch_push(&hdr("x-github-event", "push"), &branch).is_none());
+        assert!(delivery_is_not_a_branch_push(&hdr("x-gitlab-event", "Push Hook"), &branch).is_none());
+        assert!(delivery_is_not_a_branch_push(&none, &branch).is_none());
+        assert!(delivery_is_not_a_branch_push(&none, &serde_json::json!({})).is_none());
+        assert!(delivery_is_not_a_branch_push(&hdr("x-github-event", "ping"), &serde_json::json!({ "zen": "x" })).is_some());
+        assert!(delivery_is_not_a_branch_push(&hdr("x-gitlab-event", "Tag Push Hook"), &branch).is_some());
+        assert!(delivery_is_not_a_branch_push(&none, &serde_json::json!({ "ref": "refs/tags/v1" })).is_some());
+    }
+
+    #[test]
+    fn auto_rollback_skips_rows_without_an_image_of_their_own() {
+        let rows = vec![
+            ("compose".to_string(), "c3".to_string()),
+            (String::new(), "c2".to_string()),
+            ("dockpanel-git-app:old1234".to_string(), "c1".to_string()),
+        ];
+        assert_eq!(
+            auto_rollback_target(rows),
+            Some(("dockpanel-git-app:old1234".to_string(), "c1".to_string()))
+        );
+        assert_eq!(auto_rollback_target(vec![("compose".to_string(), "c".to_string())]), None);
+        assert_eq!(auto_rollback_target(Vec::new()), None);
+    }
+
+    #[test]
+    fn only_a_successful_image_build_is_a_rollback_target() {
+        assert_eq!(rollback_refusal("success", "dockpanel-git-app:abc1234"), None);
+        assert!(rollback_refusal("failed", "dockpanel-git-app:abc1234").is_some());
+        assert!(rollback_refusal("success", "compose").is_some());
+        assert!(rollback_refusal("success", "").is_some());
+        assert!(rollback_refusal("success", "dockpanel-git-a/b").is_some());
     }
 
     #[test]

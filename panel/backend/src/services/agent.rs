@@ -107,6 +107,34 @@ pub const DB_RESTORE_TIMEOUT_SECS: u64 = 270;
 /// the 360s worst case for container pull/start overhead on a cold box.
 pub const DRILL_TIMEOUT_SECS: u64 = 420;
 
+/// How long a detached task (never awaited by an axum handler) waits for a site, database
+/// or volume backup to be created, restored or verified. The plain `post` gives up after
+/// 60s, but a site archive is cut by the agent in two `tar` passes of up to 300s each
+/// (`agent/src/services/backups.rs`) and a 1.2 GB site already needs ~75s: the panel
+/// stopped listening while the agent went on and finished, so a backup that existed on
+/// disk was recorded as failed (and the scheduler then took a second one). Like
+/// `VOLUME_BACKUP_TIMEOUT_SECS` this is longer than the agent's own limit, so the agent's
+/// answer is what ends the wait. Not for a handler that awaits the call itself: those are
+/// cut at 300s by the `TimeoutLayer`, use `DB_RESTORE_TIMEOUT_SECS` there.
+pub const BACKUP_OP_TIMEOUT_SECS: u64 = 660;
+
+/// Test, provision, drop and password reset on an external database server
+/// (GH #225). Must exceed the agent's worst case — a bounded 240s client-image
+/// pull plus six 60s statements (a failed provision and its undo) is 600s — so
+/// the panel never gives up on a change the agent then completes, which would
+/// leave a database or password on the server that the panel does not record.
+/// A handler is still cut at 300s by the router's `TimeoutLayer`, so a handler
+/// that uses this runs the call and its bookkeeping through
+/// `routes::databases::run_to_completion`, which outlives the cut.
+pub const EXTERNAL_DB_ADMIN_TIMEOUT_SECS: u64 = 720;
+
+/// A scheduled dump of an external database (GH #225), from a detached task.
+/// The agent may pull its client image (240s) before the 600s dump, then
+/// encrypt and hash the file; `BACKUP_OP_TIMEOUT_SECS` (660) is shorter than
+/// that, and giving up early made the executor retry while the first dump was
+/// still being written, so two dumps ran and the first file went unrecorded.
+pub const EXTERNAL_DB_DUMP_TIMEOUT_SECS: u64 = 960;
+
 /// Effectively-disabled total timeout for streamed remote requests.
 ///
 /// reqwest only offers a *total* per-request timeout, and the client default

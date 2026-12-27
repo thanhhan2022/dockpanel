@@ -389,13 +389,6 @@ pub async fn deploy(
     let deploy_cpu = body.cpu_percent;
     let deploy_gpu_enabled = body.gpu_enabled;
 
-    // Read reverse proxy preference (nginx or traefik)
-    let reverse_proxy: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM settings WHERE key = 'reverse_proxy'"
-    ).fetch_optional(&state.db).await
-        .map_err(|e| internal_error("docker app reverse proxy setting", e))?;
-    let use_traefik = reverse_proxy.map(|(v,)| v == "traefik").unwrap_or(false);
-
     // The mode is decided once, before any provisioning task starts — mirroring
     // stacks::create, whose `requested_tls_mode`/`plan_tls` this reuses so a
     // template app gets the SAME `provided`-mode validation (alias grammar,
@@ -451,9 +444,6 @@ pub async fn deploy(
     }
     if let Some(cpu) = deploy_cpu {
         agent_body["cpu_percent"] = serde_json::json!(cpu);
-    }
-    if use_traefik {
-        agent_body["use_traefik"] = serde_json::json!(true);
     }
 
     // Spawn background deploy task
@@ -609,7 +599,7 @@ pub async fn deploy(
         // Step 2: Pull image + deploy container (+ proxy + SSL handled by agent)
         emit("pull", "Pulling Docker image", "in_progress", None);
 
-        match agent.post("/apps/deploy", Some(agent_body)).await {
+        match agent.post_long("/apps/deploy", Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
             Ok(result) => {
                 emit("pull", "Pulling Docker image", "done", None);
                 emit("start", "Starting container", "done", None);
@@ -1861,7 +1851,26 @@ pub async fn ollama_list_models(
     Ok(Json(result))
 }
 
-/// POST /api/apps/{container_id}/ollama/pull — Pull a model into an Ollama container.
+/// GET /api/apps/{container_id}/ollama/pull — State of the latest model pull.
+pub async fn ollama_pull_status(
+    State(_state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(_server_id, agent): ServerScope,
+    Path(container_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    if !is_valid_container_id(&container_id) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid container ID"));
+    }
+    let result = agent
+        .get(&format!("/apps/{container_id}/ollama/pull"))
+        .await
+        .map_err(|e| agent_error("Ollama pull status", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/apps/{container_id}/ollama/pull — Start pulling a model into an Ollama container
+/// (the agent answers at once; the browser polls the GET above).
 pub async fn ollama_pull_model(
     State(_state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -2142,10 +2151,12 @@ pub async fn compose_deploy(
             .await?;
     }
 
-    let result = agent
-        .post("/apps/compose/deploy", Some(serde_json::json!({ "yaml": yaml })))
-        .await
-        .map_err(|e| agent_error("Docker deploy", e))?;
+    // Same wait as a stack's deploy: the agent pulls image after image (300s each) and
+    // the plain 60s `post` reported a failure for a deploy that went on to succeed.
+    let result = match super::stacks::post_within_request(&agent, "/apps/compose/deploy", Some(serde_json::json!({ "yaml": yaml }))).await {
+        Some(r) => r.map_err(|e| agent_error("Docker deploy", e))?,
+        None => return Err(super::stacks::stack_still_deploying()),
+    };
 
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "app.compose_deploy",

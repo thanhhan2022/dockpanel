@@ -285,7 +285,13 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
             &format!("Failed to create {VMAIL_DIR} — mail cannot be stored"),
         ));
     }
-    let _ = safe_command_unsandboxed("chown", &[]).args(["-R", "vmail:vmail", VMAIL_DIR]).output().await;
+    let chown_vmail = safe_command_unsandboxed("chown", &[]).args(["-R", "vmail:vmail", VMAIL_DIR]).output().await;
+    if !chown_vmail.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to hand {VMAIL_DIR} to the vmail account — mail cannot be stored"),
+        ));
+    }
     label_vmail_for_selinux().await;
 
     // 3. Create config directories
@@ -550,8 +556,8 @@ service auth {{
         write_dovecot_users("").await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write dovecot users: {e}")))?;
     }
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_MAILBOX).output().await;
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_ALIAS).output().await;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_ALIAS]).await?;
 
     // 7a. Arm sender-identity enforcement, so a box is protected from its first
     // mailbox rather than from its first mailbox CHANGE. Deliberately not part
@@ -1028,8 +1034,10 @@ async fn dkim_generate(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to read public key: {e}")))?;
 
     // Set permissions
-    let _ = safe_command("chmod").args(["600", &private_path]).output().await;
-    let _ = safe_command("chown").args(["opendkim:opendkim", &private_path]).output().await;
+    // OpenDKIM must be able to read the key and nobody else may: a failure here
+    // would leave a key the DNS record vouches for but nothing can sign with.
+    run_checked("chmod", &["600", &private_path]).await?;
+    run_checked("chown", &["opendkim:opendkim", &private_path]).await?;
 
     // Bind the new key to its domain. Generating a keypair and publishing the
     // public half in DNS is not DKIM: until the domain appears in OpenDKIM's
@@ -1065,8 +1073,8 @@ async fn domain_configure(
     tokio::fs::create_dir_all(&maildir).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create maildir: {e}")))?;
 
-    // Set ownership to vmail user
-    let _ = safe_command("chown").args(["-R", "vmail:vmail", &maildir]).output().await;
+    // Set ownership to vmail user: a root-owned maildir cannot be delivered into.
+    run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?;
 
     tracing::info!("Mail domain configured: {domain}");
     Ok(ok(&format!("Domain {domain} configured")))
@@ -1251,8 +1259,8 @@ async fn sync_config(
     ensure_sender_login_enforcement(&build_sender_login_map(&body)).await;
 
     // 6. Run postmap to rebuild hash tables
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_MAILBOX).output().await;
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_ALIAS).output().await;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_ALIAS]).await?;
 
     // 7. Reload Postfix and Dovecot
     for service in &["postfix", "dovecot"] {
@@ -1274,7 +1282,7 @@ async fn sync_config(
             if let Err(e) = tokio::fs::create_dir_all(&maildir).await {
                 tracing::warn!("Failed to create maildir {maildir}: {e}");
             }
-            let _ = safe_command("chown").args(["-R", "vmail:vmail", &maildir]).output().await;
+            run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?;
         }
     }
 
@@ -1753,6 +1761,15 @@ async fn remove_webmail_nginx() {
 async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<serde_json::Value>, ApiErr> {
     let domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("localhost");
     let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(8888) as u16;
+    // Absent means "as before" (a saved name, else the automatic one); an empty
+    // string clears the saved name.
+    let requested = body.get("mail_host").and_then(|v| v.as_str()).map(str::trim);
+    if requested.is_some_and(|h| !h.is_empty() && !super::is_valid_domain(h)) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid mail server name"));
+    }
+    if domain != "localhost" && !super::is_valid_domain(domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
 
     tracing::info!("Installing Roundcube webmail on port {port}...");
 
@@ -1791,19 +1808,29 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     crate::services::host_env::selinux_label_path(&webmail_db, "container_file_t").await;
 
     let panel_host = panel_server_name();
+    let automatic = panel_tls_paths().and(panel_host.clone());
+    let saved = saved_webmail_mail_host();
+    let mail_host = webmail_mail_host(requested, saved.as_deref(), automatic.as_deref(), domain);
     let mut args: Vec<String> = vec![
         "run".into(), "-d".into(),
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
         "-v".into(), crate::services::host_env::format_docker_bind(&webmail_db, ROUNDCUBE_CONTAINER_DB_DIR),
-        "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{domain}"),
+        "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{mail_host}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
-        "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{domain}"),
+        "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{mail_host}"),
         "-e".into(), "ROUNDCUBEMAIL_SMTP_PORT=587".into(),
         "-e".into(), "ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE=25M".into(),
         "-e".into(), "ROUNDCUBEMAIL_PROXY_WHITELIST=127.0.0.1".into(),
     ];
+    // The mail server is this machine. Resolving its name to the host inside the
+    // container keeps IMAP and SMTP off public DNS (a proxied name does not carry
+    // 993 or 587) while TLS still checks the certificate against the name.
+    if mail_host != "localhost" {
+        args.push("--add-host".into());
+        args.push(format!("{mail_host}:host-gateway"));
+    }
     if let Some(host) = panel_host.as_deref() {
         args.push("-e".into());
         args.push(format!("ROUNDCUBEMAIL_TRUSTED_HOSTS={host}"));
@@ -1841,10 +1868,58 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Roundcube deploy failed: {}", &stderr[..200.min(stderr.len())])));
     }
 
+    // Remembered only after a successful run, so a later reinstall reuses it.
+    if let Some(name) = requested {
+        let keep = (!name.is_empty() && Some(name) != automatic.as_deref()).then_some(name);
+        if let Err(e) = save_webmail_mail_host(keep) {
+            tracing::warn!("Could not save the webmail mail server name: {e}");
+        }
+    }
+
     write_webmail_nginx(port).await?;
 
     tracing::info!("Roundcube webmail deployed on port {port}, panel-vhost /webmail/ proxy active");
     Ok(Json(serde_json::json!({ "ok": true, "port": port })))
+}
+
+/// Where the administrator's choice of webmail mail server name is kept: beside
+/// the webmail database, which also outlives the container.
+fn webmail_mail_host_file() -> String {
+    format!("{}/roundcube/mail-host", crate::services::docker_apps::APP_DATA_DIR)
+}
+
+fn saved_webmail_mail_host() -> Option<String> {
+    let name = std::fs::read_to_string(webmail_mail_host_file()).ok()?;
+    let name = name.trim();
+    super::is_valid_domain(name).then(|| name.to_string())
+}
+
+fn save_webmail_mail_host(name: Option<&str>) -> std::io::Result<()> {
+    let file = webmail_mail_host_file();
+    match name {
+        Some(name) => std::fs::write(file, name),
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// The name Roundcube uses for IMAP and SMTP. A hosted mail domain is only the
+/// last resort: the certificate Dovecot and Postfix serve is the panel host's
+/// (`panel_tls_paths`), and the domain itself may sit behind a web proxy.
+fn webmail_mail_host(
+    requested: Option<&str>,
+    saved: Option<&str>,
+    automatic: Option<&str>,
+    domain: &str,
+) -> String {
+    let chosen = match requested {
+        Some("") => None,
+        Some(name) => Some(name),
+        None => saved,
+    };
+    chosen.or(automatic).unwrap_or(domain).to_string()
 }
 
 /// Extract `(installed, running, port)` from a Roundcube container inspect response.
@@ -1896,6 +1971,10 @@ async fn webmail_status(State(state): State<AppState>) -> Json<serde_json::Value
         "installed": installed,
         "running": running,
         "port": port,
+        // What an install would use with no name given; null leaves the caller
+        // to offer the mail domain.
+        "mail_host": saved_webmail_mail_host()
+            .or_else(|| panel_tls_paths().and(panel_server_name())),
     }))
 }
 
@@ -1928,12 +2007,23 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
 
     // Write SASL password file
     let sasl_content = format!("[{}]:{} {}:{}\n", body.host, body.port, body.username, body.password);
-    write_file_atomic("/etc/postfix/sasl_passwd", &sasl_content).await
+    write_secret_file_atomic("/etc/postfix/sasl_passwd", &sasl_content).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write sasl_passwd: {e}")))?;
 
-    // Set permissions
-    let _ = safe_command("chmod").args(["600", "/etc/postfix/sasl_passwd"]).output().await;
-    let _ = safe_command("postmap").arg("/etc/postfix/sasl_passwd").output().await;
+    // Postfix reads the hashed map, not the text file: without it every relayed
+    // message fails to authenticate while the panel says the relay is set up.
+    match safe_command("postmap").arg("/etc/postfix/sasl_passwd").output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("postmap sasl_passwd failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        Err(e) => {
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("postmap could not run: {e}")));
+        }
+    }
 
     // Update Postfix main.cf
     let main_cf = tokio::fs::read_to_string("/etc/postfix/main.cf").await.unwrap_or_default();
@@ -1953,7 +2043,18 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
     write_file_atomic("/etc/postfix/main.cf", &format!("{cleaned}{relay_config}")).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Config write failed: {e}")))?;
 
-    let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
+    match safe_command("systemctl").args(["reload", "postfix"]).output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Relay written but postfix did not reload: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        Err(e) => {
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Relay written but postfix reload could not run: {e}")));
+        }
+    }
 
     tracing::info!("SMTP relay configured: [{}]:{}", body.host, body.port);
     Ok(ok("SMTP relay configured"))
@@ -1992,38 +2093,16 @@ async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 
 // ── Mail Logs ───────────────────────────────────────────────────────────
 
-/// Where this box's MTA log actually lives.
-///
-/// Probed rather than branched on the package manager, because the name is a
-/// property of the running syslog configuration, not of the distro family — a
-/// Debian box with an unusual rsyslog config, or an RHEL box with none at all,
-/// both answer correctly here. Falls back to the Debian name so the failure
-/// mode on a box with neither file is unchanged.
-pub async fn mail_log_path() -> String {
-    for candidate in ["/var/log/mail.log", "/var/log/maillog"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "/var/log/mail.log".to_string()
-}
-
 /// GET /mail/logs — Parse the mail log for recent activity and stats.
 async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
-    // Debian's rsyslog writes `/var/log/mail.log`; the RHEL family writes
-    // `/var/log/maillog`. Hardcoding the Debian name meant this endpoint
-    // returned `sent:0, received:0` on every RHEL box — measured on Rocky 9.8
-    // minutes after that box had sent and received a DKIM-signed message
-    // (s268). It is the page an operator opens when mail is missing, so it
-    // failed exactly when it was needed.
-    let path = mail_log_path().await;
-    // Read last portion of the log (tail -5000 to avoid reading huge files)
-    let output = safe_command("tail")
-        .args(["-n", "5000", &path])
-        .output().await;
-    let content = output.ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    // `mail.log`, `maillog` on the RHEL family, or the journal when no syslog
+    // daemon writes either. A log that cannot be read is an error: zeros would
+    // tell an operator looking for lost mail that none was handled.
+    let content = crate::services::logs::mail_source()
+        .await
+        .tail(5000)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     let mut sent = 0u32;
     let mut received = 0u32;
@@ -2039,11 +2118,11 @@ async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
 
         // Collect recent entries (last 50 interesting lines)
         if recent.len() < 50 && (line.contains("status=") || line.contains("NOQUEUE") || line.contains("delivered")) {
-            let time = if line.len() >= 15 { &line[..15] } else { "" };
+            let (time, message) = crate::services::logs::split_timestamp(line);
             let is_error = line.contains("bounced") || line.contains("reject") || line.contains("error");
             recent.push(serde_json::json!({
                 "time": time,
-                "message": if line.len() > 16 { &line[16..line.len().min(200)] } else { line },
+                "message": message.chars().take(184).collect::<String>(),
                 "level": if is_error { "error" } else { "info" },
             }));
         }
@@ -2210,7 +2289,13 @@ async fn mailbox_backup(Json(body): Json<MailboxBackupRequest>) -> Result<Json<s
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&backup_file, std::fs::Permissions::from_mode(0o600)).await;
+        if let Err(e) = tokio::fs::set_permissions(&backup_file, std::fs::Permissions::from_mode(0o600)).await {
+            let _ = tokio::fs::remove_file(&backup_file).await;
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Backup failed: could not restrict the archive to 0600: {e}"),
+            ));
+        }
     }
 
     // Get file size
@@ -2261,7 +2346,7 @@ async fn mailbox_restore(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     }
 
     // Fix permissions
-    let _ = safe_command("chown").args(["-R", "vmail:vmail", &format!("{maildir}/{user}")]).output().await;
+    run_checked("chown", &["-R", "vmail:vmail", &format!("{maildir}/{user}")]).await?;
 
     tracing::info!("Mailbox restored: {email} from {backup_file}");
     Ok(ok(&format!("Mailbox {email} restored")))
@@ -2563,6 +2648,45 @@ async fn tls_enforce(Json(body): Json<serde_json::Value>) -> Result<Json<serde_j
 
 // ── Helper ──────────────────────────────────────────────────────────────
 
+/// Run a system command that a handler's success depends on; a non-zero exit or
+/// a command that cannot start is the handler's error, with the command's stderr.
+async fn run_checked(cmd: &str, args: &[&str]) -> Result<(), ApiErr> {
+    let out = safe_command(cmd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{cmd} could not run: {e}")))?;
+    if !out.status.success() {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        ));
+    }
+    Ok(())
+}
+
+/// Like [`write_file_atomic`] for a file that holds a secret: the temporary file
+/// is created 0600, so the content is never readable by anyone else, not even
+/// for the moment between a plain write and a later chmod.
+async fn write_secret_file_atomic(path: &str, content: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::AsyncWriteExt;
+    let tmp_path = format!("{path}.tmp");
+    let _ = tokio::fs::remove_file(&tmp_path).await; // a stale file keeps its old mode
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).await.map_err(|e| e.to_string())?;
+    f.flush().await.map_err(|e| e.to_string())?;
+    drop(f);
+    tokio::fs::rename(&tmp_path, path).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn write_file_atomic(path: &str, content: &str) -> Result<(), String> {
     let tmp_path = format!("{path}.tmp");
     tokio::fs::write(&tmp_path, content).await.map_err(|e| e.to_string())?;
@@ -2599,7 +2723,17 @@ async fn write_dovecot_users(content: &str) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    let _ = safe_command("chown").args(["root:dovecot", &tmp_path]).output().await;
+    let chown = safe_command("chown").args(["root:dovecot", &tmp_path]).output().await;
+    match chown {
+        Ok(o) if o.status.success() => {}
+        other => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(match other {
+                Ok(o) => format!("chown root:dovecot failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => format!("chown could not run: {e}"),
+            });
+        }
+    }
     tokio::fs::rename(&tmp_path, DOVECOT_USERS).await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -2735,6 +2869,18 @@ pub async fn heal_postfix_submissions() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webmail_mail_host_precedence() {
+        use super::webmail_mail_host as pick;
+        let panel = Some("panel.example.com");
+        assert_eq!(pick(None, None, panel, "example.com"), "panel.example.com");
+        assert_eq!(pick(None, Some("mx.example.com"), panel, "example.com"), "mx.example.com");
+        assert_eq!(pick(Some("mail.example.com"), Some("mx.example.com"), panel, "example.com"), "mail.example.com");
+        // An emptied field goes back to automatic, not to the saved name.
+        assert_eq!(pick(Some(""), Some("mx.example.com"), panel, "example.com"), "panel.example.com");
+        assert_eq!(pick(None, None, None, "example.com"), "example.com");
+    }
+
     use super::*;
 
     /// The regression this helper exists for: between s268 and s270 the value

@@ -6,6 +6,7 @@ import { api, ApiError } from "../api";
 import ProvisionLog from "../components/ProvisionLog";
 import { PrereqList, usePrereqs } from "../components/Prerequisite";
 import { FieldHelp } from "../components/FieldHelp";
+import ImageVersionDialog from "../components/ImageVersionDialog";
 import { timeAgo } from "../utils/format";
 
 /// What the agent substitutes for an environment value it will not show. The
@@ -221,9 +222,6 @@ const appIcons: Record<string, ReactNode> = {
   ),
   pgadmin: (
     <svg className="w-6 h-6" viewBox="0 0 128 128"><rect rx="16" fill="#336791" width="128" height="128"/><path fill="#fff" d="M64 18c-18.8 0-34 13.6-34 30.4 0 10.8 6.4 20.2 16 25.6V96c0 4.4 3.6 8 8 8h20c4.4 0 8-3.6 8-8V74c9.6-5.4 16-14.8 16-25.6C98 31.6 82.8 18 64 18z" opacity=".2"/><path fill="#fff" d="M64 24c-15.2 0-27.6 11-27.6 24.6 0 9.4 5.8 17.6 14.4 21.6l2.2 1V88h22V71.2l2.2-1c8.6-4 14.4-12.2 14.4-21.6C91.6 35 79.2 24 64 24zM56 54a5 5 0 110-10 5 5 0 010 10zm16 0a5 5 0 110-10 5 5 0 010 10z" opacity=".9"/><path fill="#fff" d="M53 88h22v6H53z" opacity=".6"/><circle fill="#fff" cx="92" cy="28" r="6" opacity=".7"/><path fill="#fff" d="M92 34v16" stroke="#fff" strokeWidth="3" opacity=".5"/><path fill="#fff" d="M84 42h16" stroke="#fff" strokeWidth="3" opacity=".5"/></svg>
-  ),
-  minio: (
-    <svg className="w-6 h-6" viewBox="0 0 128 128"><rect rx="16" fill="#c72c48" width="128" height="128"/><path fill="#fff" d="M28 92V52l20-24v64h-8V44l-4 4v44h-8zm24 0V36l20 28V92h-8V72l-4-5.6V92h-8zm24 0V28l20 24v40h-8V58l-4-4v38h-8zm24 0V52l12-14v54H100z" opacity=".9"/></svg>
   ),
   meilisearch: (
     <svg className="w-6 h-6" viewBox="0 0 128 128"><path fill="#ff5caa" d="M20 100l24-72h20l-24 72H20zm22 0l24-72h20l-24 72H42zm22 0l24-72h20l-24 72H64z" opacity=".9"/></svg>
@@ -486,6 +484,7 @@ export default function Apps() {
   const [envSaving, setEnvSaving] = useState(false);
   // Update SSE state
   const [updateDeployId, setUpdateDeployId] = useState<string | null>(null);
+  const [versionTarget, setVersionTarget] = useState<{ id: string; name: string; image: string } | null>(null);
 
   // Container stats state
   const [statsTarget, setStatsTarget] = useState<string | null>(null);
@@ -559,6 +558,25 @@ export default function Apps() {
     try { return JSON.parse(localStorage.getItem('dp-app-tags') || '{}'); } catch { return {}; }
   });
   const [tagFilter, setTagFilter] = useState("");
+  // A tag belongs to an app name on one server: the container ID changes every
+  // time the app is recreated (version, env, update).
+  const tagKey = (app: DeployedApp) => `${activeServer?.id ?? ""}/${app.name}`;
+  const saveTags = (next: Record<string, string>) => {
+    setAppTags(next);
+    localStorage.setItem('dp-app-tags', JSON.stringify(next));
+  };
+  // Tags saved before this were keyed on the container ID; move them over.
+  useEffect(() => {
+    if (!activeServer) return;
+    const old = apps.filter(a => appTags[a.container_id]);
+    if (old.length === 0) return;
+    const next = { ...appTags };
+    for (const a of old) {
+      next[tagKey(a)] ||= next[a.container_id];
+      delete next[a.container_id];
+    }
+    saveTags(next);
+  }, [apps, activeServer]);
 
   // Container metrics history state (Feature #8)
   const [statsHistory, setStatsHistory] = useState<Record<string, { cpu: number; mem: number }[]>>({});
@@ -1333,7 +1351,7 @@ volumes:
       services: 2,
       yaml: `services:
   ghost:
-    image: ghost:latest
+    image: ghost:6
     restart: unless-stopped
     ports: ["2368:2368"]
     environment:
@@ -1343,6 +1361,10 @@ volumes:
       database__connection__password: ghost_password
       database__connection__database: ghost
       url: http://localhost:2368
+      # No mail is configured here, so Ghost could not send its sign-in code.
+      security__staffDeviceVerification: "false"
+    # Uploaded images and themes. Without this they are lost when the stack is edited.
+    volumes: [ghost_content:/var/lib/ghost/content]
     depends_on: [db]
   db:
     image: mysql:8
@@ -1354,6 +1376,7 @@ volumes:
       MYSQL_PASSWORD: ghost_password
     volumes: [ghost_mysql:/var/lib/mysql]
 volumes:
+  ghost_content:
   ghost_mysql:`,
     },
     {
@@ -1449,7 +1472,7 @@ volumes:
 
   // Filter apps by tag (Feature #7)
   const standaloneApps = apps.filter(a => !a.stack_id);
-  const filteredApps = standaloneApps.filter(a => !tagFilter || appTags[a.container_id] === tagFilter);
+  const filteredApps = standaloneApps.filter(a => !tagFilter || appTags[tagKey(a)] === tagFilter);
 
   // Template gallery search (name, description, category)
   const templateNeedle = searchQuery.trim().toLowerCase();
@@ -1525,6 +1548,20 @@ volumes:
           sseUrl={`/api/apps/deploy/${updateDeployId}/log`}
           onComplete={() => {
             setUpdateDeployId(null);
+            loadApps();
+          }}
+        />
+      )}
+
+      {versionTarget && (
+        <ImageVersionDialog
+          appName={versionTarget.name}
+          containerId={versionTarget.id}
+          image={versionTarget.image}
+          onClose={() => { setVersionTarget(null); loadApps(); }}
+          onDone={(image) => {
+            setMessage({ text: `${versionTarget.name} now runs ${image}`, type: "success" });
+            setVersionTarget(null);
             loadApps();
           }}
         />
@@ -1846,12 +1883,8 @@ volumes:
                           );
                         })()}
                         <select
-                          value={appTags[app.container_id] || ''}
-                          onChange={e => {
-                            const next = { ...appTags, [app.container_id]: e.target.value };
-                            setAppTags(next);
-                            localStorage.setItem('dp-app-tags', JSON.stringify(next));
-                          }}
+                          value={appTags[tagKey(app)] || ''}
+                          onChange={e => saveTags({ ...appTags, [tagKey(app)]: e.target.value })}
                           onClick={e => e.stopPropagation()}
                           className="px-1 py-0.5 bg-dark-700 text-dark-200 rounded text-[10px] border-0 cursor-pointer"
                         >
@@ -2027,6 +2060,17 @@ volumes:
                         >
                           {actionLoading === `${app.container_id}-update` ? "Updating..." : updateInfo[app.container_id]?.update_available ? "Update Now" : "Update"}
                         </button>
+                        {/* An older agent can report a bare image ID, which has no tag to change. */}
+                        {app.image && !app.image.startsWith("sha256:") && (
+                          <button
+                            onClick={() => setVersionTarget({ id: app.container_id, name: app.name, image: app.image! })}
+                            disabled={!!actionLoading}
+                            className="px-2 py-1 rounded text-xs font-medium bg-dark-700 text-dark-300 hover:bg-dark-600 disabled:opacity-50"
+                            title="Change the image tag, for example to move to a new major version"
+                          >
+                            Version
+                          </button>
+                        )}
                         <button
                           onClick={async () => {
                             const cfg = await api.get<{ auto_sleep_enabled: boolean; sleep_after_minutes: number }>(`/apps/${app.container_id}/sleep-config`);
@@ -3825,6 +3869,9 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [pulling, setPulling] = useState<string | null>(null);
+  const [pullProgress, setPullProgress] = useState("");
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [customModel, setCustomModel] = useState("");
   const [pullResult, setPullResult] = useState<{ type: string; msg: string }>({ type: "", msg: "" });
@@ -3840,23 +3887,58 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
 
   useEffect(() => { loadModels(); }, [containerId]);
 
-  const pullModel = async (name: string) => {
-    setPulling(name);
-    setPullResult({ type: "", msg: "" });
-    try {
-      const res = await api.post<{ success: boolean; stderr: string }>(`/apps/${containerId}/ollama/pull`, { model: name });
-      if (res.success) {
-        setPullResult({ type: "success", msg: `Pulled ${name}` });
+  type PullState = { status: string; model?: string; progress?: string; error?: string; success?: boolean; stderr?: string };
+
+  // The agent downloads in the background; ask how it goes until it ends.
+  const watchPull = async (name: string) => {
+    for (;;) {
+      await new Promise(r => setTimeout(r, 2000));
+      if (!alive.current) return;
+      const st = await api.get<PullState>(`/apps/${containerId}/ollama/pull`);
+      if (st.status === "running") { setPullProgress(st.progress || ""); continue; }
+      if (st.status === "done") {
+        setPullResult({ type: "success", msg: `Pulled ${st.model || name}` });
         loadModels();
       } else {
-        setPullResult({ type: "error", msg: res.stderr || "Pull failed" });
+        setPullResult({ type: "error", msg: st.error || "Pull failed" });
+      }
+      return;
+    }
+  };
+
+  const pullModel = async (name: string) => {
+    setPulling(name);
+    setPullProgress("");
+    setPullResult({ type: "", msg: "" });
+    try {
+      const res = await api.post<PullState>(`/apps/${containerId}/ollama/pull`, { model: name });
+      if (res.status === undefined) {
+        // An agent older than the panel still answers after the whole download.
+        if (res.success) { setPullResult({ type: "success", msg: `Pulled ${name}` }); loadModels(); }
+        else setPullResult({ type: "error", msg: res.stderr || "Pull failed" });
+      } else {
+        await watchPull(name);
       }
     } catch (e) {
       setPullResult({ type: "error", msg: e instanceof Error ? e.message : "Failed" });
     } finally {
       setPulling(null);
+      setPullProgress("");
     }
   };
+
+  // Reopening the dialog while a download runs picks it up again.
+  useEffect(() => {
+    let live = true;
+    api.get<PullState>(`/apps/${containerId}/ollama/pull`).then(st => {
+      if (live && st.status === "running" && st.model) {
+        const name = st.model;
+        setPulling(name);
+        watchPull(name).catch(() => {}).finally(() => { if (live) { setPulling(null); setPullProgress(""); } });
+      }
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [containerId]);
 
   const deleteModel = async (name: string) => {
     setDeleting(name);
@@ -3887,6 +3969,11 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
             <button onClick={onClose} className="text-dark-300 hover:text-dark-50 text-2xl leading-none">&times;</button>
           </div>
 
+          {pulling && (
+            <div className="text-xs font-mono text-dark-300 bg-dark-800 border border-dark-600 rounded-lg px-3 py-2 break-all">
+              Pulling {pulling}{pullProgress ? `: ${pullProgress}` : "..."}
+            </div>
+          )}
           {pullResult.msg && (
             <div className={`mb-4 px-3 py-2 rounded text-xs ${pullResult.type === "success" ? "bg-rust-500/10 text-rust-400" : "bg-danger-500/10 text-danger-400"}`}>
               {pullResult.msg}

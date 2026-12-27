@@ -112,6 +112,39 @@ log()    { echo -e "${GREEN}[+]${NC} $1"; }
 warn()   { echo -e "${YELLOW}[!]${NC} $1"; }
 error()  { echo -e "${RED}[x]${NC} $1" >&2; }
 
+# latest_release_tag <owner/repo> — print the newest release tag, or print nothing
+# and return 1. Same shape in setup.sh and update.sh, deliberately (each runs
+# alone, and tests/latest-release-lookup-pin-e2e.sh holds them to one text).
+#
+# The REST API answers 60 requests an hour per unauthenticated IP, and a shared
+# or NATed address spends that quickly. Past it the call is HTTP 403, `curl -f`
+# turns that into an exit status, and under `set -e -o pipefail` a failing
+# pipeline inside `VAR=$(...)` ended the whole script before the "Could not
+# determine latest release" check could run (#232): the operator saw only the
+# step header. So the lookup never aborts the caller, and when the API refuses
+# it asks github.com/<repo>/releases/latest, which redirects to the tag and is
+# not counted against that limit.
+#
+# `|| true`, never `|| tag=""`: `grep -m1` leaves after the first match, curl is
+# then still writing the rest of a ~10 KB body into a closed pipe (exit 23), and
+# pipefail reports that as a failed pipeline even though the tag came out right.
+# A failed lookup is told apart by the empty or malformed tag, not by an exit code.
+latest_release_tag() {
+    local repo="$1" tag="" url=""
+    tag=$(curl --retry 3 --retry-delay 2 -fs "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | grep -m1 '"tag_name"' | cut -d'"' -f4) || true
+    if [[ ! "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]]; then
+        tag=""
+        warn "GitHub API lookup of the latest release failed (rate limit?); asking github.com instead" >&2
+        url=$(curl --retry 3 --retry-delay 2 -fsSL -o /dev/null -w '%{url_effective}' \
+            "https://github.com/${repo}/releases/latest" 2>/dev/null) || url=""
+        tag="${url##*/releases/tag/}"
+        [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]] || tag=""
+    fi
+    [ -n "$tag" ] || return 1
+    printf '%s\n' "$tag"
+}
+
 # dp_fetch <url> <out> — download, retrying the failures curl's own --retry does
 # not. Same shape as setup.sh's dp_fetch, deliberately: four programs in this
 # repo perform the identical operation against the identical host, and until
@@ -218,8 +251,7 @@ fi
 # SSH-operator flow keeps self-refresh on by default.
 if [ "${SELF_REFRESHED:-0}" != "1" ] && [ "$INSTALL_FROM_RELEASE" = "1" ] \
    && [ "${DOCKPANEL_NO_SELF_REFRESH:-0}" != "1" ]; then
-    LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null \
-        | grep -m1 '"tag_name"' | cut -d'"' -f4 || true)
+    LATEST_TAG=$(latest_release_tag "$GITHUB_REPO" 2>/dev/null) || LATEST_TAG=""
     if [ -n "$LATEST_TAG" ]; then
         REMOTE_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${LATEST_TAG}/scripts/update.sh"
         TMP=$(mktemp)
@@ -323,6 +355,33 @@ if ! command -v crontab >/dev/null 2>&1; then
     fi
 fi
 
+# ── Make sure rsync exists (control-panel import and staging copy files with it) ──
+if ! command -v rsync >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    fi
+fi
+
+# ── Make sure a Python site can make its venv (Debian family only) ────────
+if command -v apt-get >/dev/null 2>&1 && ! python3 -c 'import ensurepip' >/dev/null 2>&1; then
+    apt-get install -y python3-venv >/dev/null 2>&1 && log "Installed python3-venv (Python sites need it)" || warn "Could not install python3-venv: Python sites cannot make a venv without it"
+fi
+
+# ── Make sure sqlite3 exists (for consistent online SQLite site backups) ──
+if ! command -v sqlite3 >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y sqlite3 >/dev/null 2>&1             && log "Installed sqlite3 (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite3: site backups containing live SQLite databases need it"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y sqlite >/dev/null 2>&1             && log "Installed sqlite (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite: site backups containing live SQLite databases need it"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y sqlite >/dev/null 2>&1             && log "Installed sqlite (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite: site backups containing live SQLite databases need it"
+    fi
+fi
+
 # ── Harden a legacy inline backup cron ────────────────────────────────────
 # Installs predating v2.88.0 carry the daily dump as an INLINE crontab command
 # whose bare `>` creates the file 0666 & ~umask — so the whole panel database,
@@ -381,9 +440,9 @@ if [ "$INSTALL_FROM_RELEASE" = "1" ]; then
         log "Pinned release: $RELEASE_TAG (DOCKPANEL_VERSION)"
     else
         log "Fetching latest release..."
-        RELEASE_TAG=$(curl -sf "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" | grep '"tag_name"' | head -1 | cut -d'"' -f4)
+        RELEASE_TAG=$(latest_release_tag "$GITHUB_REPO") || RELEASE_TAG=""
         if [ -z "$RELEASE_TAG" ]; then
-            error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases"
+            error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases, or pin one: DOCKPANEL_VERSION=vX.Y.Z"
             exit 1
         fi
         log "Latest release: $RELEASE_TAG"
@@ -449,6 +508,14 @@ if [ "$INSTALL_FROM_RELEASE" = "1" ]; then
     log "Frontend updated"
 else
     # Build from source
+    # The frontend build needs a recent Node: refuse now, before the long Rust builds.
+    if [ -d "$FRONTEND_DIR" ]; then
+        if ! command -v node &> /dev/null || ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit((a===20&&b>=19)||(a===22&&b>=12)||a>22?0:1)' 2>/dev/null; then
+            error "Building from source needs Node.js 20.19+ (or 22.12+) for the frontend; found: $(node --version 2>/dev/null || echo none)."
+            error "Upgrade Node.js, or drop BUILD_FROM_SOURCE=1 so update.sh fetches the pre-built release."
+            exit 1
+        fi
+    fi
     # Detect Rust toolchain
     if command -v cargo &> /dev/null; then
         CARGO_CMD="cargo"
@@ -459,6 +526,13 @@ else
         error "Recommended: drop BUILD_FROM_SOURCE=1 — update.sh will auto-fetch pre-built binaries."
         error "If you really want to compile from source: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
         error "(note: building from source needs ~4 GB RAM — most production VPSes won't have it)"
+        exit 1
+    fi
+    # The agent's dependencies (sysinfo 0.40) need rustc 1.95+: refuse now, before the long builds.
+    rustc_ver=$("$(dirname "$(command -v "$CARGO_CMD" 2>/dev/null || echo "$CARGO_CMD")")/rustc" --version 2>/dev/null | cut -d' ' -f2)
+    if [ -z "$rustc_ver" ] || [ "$(printf '1.95.0\n%s\n' "${rustc_ver%%-*}" | sort -V | head -n1)" != "1.95.0" ]; then
+        error "Building from source needs Rust 1.95+ (rustc); found: ${rustc_ver:-none}."
+        error "Run 'rustup update stable', or drop BUILD_FROM_SOURCE=1 so update.sh fetches the pre-built release."
         exit 1
     fi
 

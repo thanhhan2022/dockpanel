@@ -37,6 +37,8 @@
 #   §C  a write that did not go into service does not claim a reload
 #   §D  what comes back when a site is enabled is the site as it is now
 #   §E  the unattended loops decline for a disabled site
+#   §G  a parked body does not outlive its site (issue #227): deleting removes it
+#       with the redirect and password files, and creating clears older ones
 #
 # Pure source analysis: no box, no network, no build.
 #
@@ -342,6 +344,87 @@ else
   else
     bad "F2 disable_site names its own listen addresses — the maintenance response will not be consulted and the site stays up"
   fi
+fi
+
+echo "§G  what a deleted site left behind does not reach the next one"
+
+# Issue #227: the parked body survived the delete of a disabled site, so the
+# recreated site's render went into it and nothing was served.
+if [ -z "$NGX_SVC_S" ] || [ -z "$NGX_RT_S" ]; then
+  bad "G1-G3 SKIPPED: agent nginx sources did not yield source"
+else
+  LEFT=$(fn_body 'pub fn domain_leftovers' "$NGX_SVC_S")
+  if has "$LEFT" 'vhost_paths\(domain\)' && has "$LEFT" 'nginx/redirects/' \
+    && has "$LEFT" 'nginx/auth/' && has "$LEFT" 'nginx/htpasswd/'; then
+    ok "G1 the parked body, the redirect rules and both password files are listed as a site's leftovers"
+  else
+    bad "G1 domain_leftovers no longer lists the parked body, redirects, auth and htpasswd"
+  fi
+
+  if has "$(fn_body 'async fn delete_site' "$NGX_RT_S")" 'remove_domain_leftovers\('; then
+    ok "G2 deleting a site removes them"
+  else
+    bad "G2 delete_site leaves the parked body and password files for the next site of this name"
+  fi
+
+  PUT_BODY=$(fn_body 'async fn put_site' "$NGX_RT_S")
+  if has "$PUT_BODY" 'query\.new_site' && before "$PUT_BODY" 'remove_domain_leftovers\(' 'render_site_config\('; then
+    ok "G3 creating a site clears older leftovers before the render reads what is on disk"
+  else
+    bad "G3 put_site no longer clears leftovers for a new site before rendering it"
+  fi
+fi
+
+# G4 — every panel path that inserts a site row tells the agent it is new. A
+# count, so that a fifth creating path cannot join without saying so.
+INSERTS=0; NEWS=0
+for f in $(find panel/backend/src -name '*.rs' | sort); do
+  body=$(code "$f")
+  INSERTS=$((INSERTS + $(count "$body" 'INSERT INTO sites ')))
+  NEWS=$((NEWS + $(count "$body" 'nginx/sites/.*\?new_site=true')))
+done
+# One sender inserts no row: the first configuration of an imported node or
+# python site, which never had a web server config of its own.
+FIRST=$(count "$(fn_body 'pub async fn update_app[(]' "$(code panel/backend/src/routes/sites.rs)")" 'nginx/sites/.*\?new_site=true')
+NEWS=$((NEWS - FIRST))
+if [ "$INSERTS" -ge 4 ] && [ "$INSERTS" -eq "$NEWS" ] && [ "$FIRST" -eq 1 ]; then
+  ok "G4 each of the $INSERTS site-creating paths sends new_site to the agent"
+else
+  bad "G4 $INSERTS paths insert a site but $NEWS send new_site=true"
+fi
+
+# G5 — the state the issue left a site in, parked and nothing in service, was
+# refused with 404, so the broken site could not be removed from the panel. An
+# imported node or python site had the same fate with no vhost at all.
+DEL_BODY=""
+[ -n "$NGX_RT_S" ] && DEL_BODY=$(fn_body 'async fn delete_site' "$NGX_RT_S")
+if [ -z "$DEL_BODY" ]; then
+  bad "G5-G6 SKIPPED: $NGX_RT did not yield delete_site"
+else
+  if has "$DEL_BODY" '!std::path::Path::new\(&parked\)\.exists\(\)' \
+    && has "$DEL_BODY" '!std::path::Path::new\(&site_dir\)\.exists\(\)'; then
+    ok "G5 a site with only a parked body, or only files, can still be deleted"
+  else
+    bad "G5 delete_site refuses a site that has a parked body or files and nothing in service"
+  fi
+
+  if has "$DEL_BODY" 'StatusCode::NOT_FOUND'; then
+    bad "G6 delete_site answers 404 again — a site row with nothing on disk cannot be removed"
+  else
+    ok "G6 a site with nothing on disk is not an error, so its row can be dropped"
+  fi
+fi
+
+# G7 — the database containers and the firewall rule went first, so a removal the
+# agent refused left a listed site whose databases were already destroyed.
+SITES_RM=$(fn_body 'pub async fn remove[(]' "$(code panel/backend/src/routes/sites.rs)")
+if [ -z "$SITES_RM" ]; then
+  bad "G7 SKIPPED: could not bound sites::remove"
+elif before "$SITES_RM" 'agent_error\("Site removal"' '/databases/\{container_id\}' \
+  && before "$SITES_RM" 'agent_error\("Site removal"' 'unblock_app_port\('; then
+  ok "G7 databases and the firewall rule are removed only after the site is"
+else
+  bad "G7 sites::remove destroys databases or the firewall rule before the removal can still fail"
 fi
 
 echo

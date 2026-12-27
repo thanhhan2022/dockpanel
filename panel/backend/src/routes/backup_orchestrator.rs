@@ -5,6 +5,7 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::services::backup_policy_executor::database_check_body;
 use crate::auth::{AdminUser, AuthUser, ServerScope};
 use crate::error::{internal_error, err, agent_error, paginate, require_admin, ApiError};
 use crate::services::activity;
@@ -953,11 +954,13 @@ pub async fn create_db_backup(
     AuthUser(claims): AuthUser,
     Json(req): Json<CreateDbBackupRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    // Fetch database details (join with sites for user ownership and server_id)
+    // Fetch database details (owner is a site or a stack: LEFT JOIN both, like databases.rs)
     let row: Option<(Uuid, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, s.server_id \
-         FROM databases d JOIN sites s ON d.site_id = s.id \
-         WHERE d.id = $1 AND s.user_id = $2"
+        "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, COALESCE(s.server_id, st.server_id) \
+         FROM databases d \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE d.id = $1 AND COALESCE(s.user_id, st.user_id) = $2"
     )
     .bind(req.database_id).bind(claims.sub)
     .fetch_optional(&state.db).await
@@ -1014,7 +1017,18 @@ pub async fn create_db_backup(
         "encryption_key": encryption_key,
     });
 
-    let result = agent.post("/db-backups/dump", Some(body)).await
+    // GH #225: a database on an external server is dumped by the agent's client
+    // container (`/external-db/dump`), never `docker exec`.
+    let (dump_path, body) = match crate::services::db_target::load(&state.db, &state.config.jwt_secret, db_id)
+        .await
+        .map_err(|e| internal_error("create db backup", e))?
+        .filter(|i| i.is_external())
+    {
+        Some(info) => info.dump_call(encryption_key.as_deref()),
+        None => ("/db-backups/dump", body),
+    };
+
+    let result = agent.post_long(dump_path, Some(body), crate::services::agent::DB_RESTORE_TIMEOUT_SECS).await
         .map_err(|e| agent_error("Database backup", e))?;
 
     let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1065,7 +1079,10 @@ pub async fn list_db_backups(
 
     let backups: Vec<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE COALESCE(s.user_id, st.user_id) = $1 \
          ORDER BY db.created_at DESC LIMIT $2 OFFSET $3"
     )
     .bind(claims.sub).bind(limit).bind(offset)
@@ -1083,8 +1100,10 @@ pub async fn delete_db_backup(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let backup: Option<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
-         WHERE db.id = $2"
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE db.id = $2 AND COALESCE(s.user_id, st.user_id) = $1"
     )
     .bind(claims.sub).bind(id)
     .fetch_optional(&state.db).await
@@ -1132,8 +1151,10 @@ pub async fn restore_db_backup(
     // Look up the backup record, verify ownership
     let backup: Option<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
-         WHERE db.id = $2"
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE db.id = $2 AND COALESCE(s.user_id, st.user_id) = $1"
     )
     .bind(claims.sub).bind(id)
     .fetch_optional(&state.db).await
@@ -1212,7 +1233,16 @@ pub async fn restore_db_backup(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid backup path"));
     }
 
-    let agent_path = format!("/db-backups/{}/restore/{}", backup.db_name, backup.filename);
+    // GH #225: restoring into a database on an external server goes through
+    // `/external-db/restore/…`, run on this host where the dump file lives.
+    let (agent_path, body) = match crate::services::db_target::load(&state.db, &state.config.jwt_secret, backup.database_id)
+        .await
+        .map_err(|e| internal_error("restore db backup", e))?
+        .filter(|i| i.is_external())
+    {
+        Some(info) => info.restore_call(&backup.filename, &user, encryption_key.as_deref()),
+        None => (format!("/db-backups/{}/restore/{}", backup.db_name, backup.filename), body),
+    };
     // `post` and not `post_long` was a 60-second budget on an operation the agent gives
     // 600 (agent/src/services/database_backup.rs), on both transports — the local client
     // times out at 60s and the remote reqwest client defaults to the same. Any restore of
@@ -1281,7 +1311,7 @@ pub async fn create_volume_backup(
         "container_name": req.container_name,
     });
 
-    let result = agent.post("/volume-backups/create", Some(body)).await
+    let result = agent.post_long("/volume-backups/create", Some(body), crate::services::backup_policy_executor::VOLUME_BACKUP_TIMEOUT_SECS).await
         .map_err(|e| agent_error("Volume backup", e))?;
 
     let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1424,9 +1454,10 @@ pub async fn restore_volume_backup(
     // the restore rather than calling this path, so a green drill says nothing
     // about whether the real restore runs.
     let agent_path = format!("/volume-backups/{}/restore/{}", backup.container_name, backup.filename);
-    let result = agent.post(
+    let result = agent.post_long(
         &agent_path,
         Some(serde_json::json!({ "volume_name": backup.volume_name })),
+        crate::services::agent::DB_RESTORE_TIMEOUT_SECS,
     ).await
         .map_err(|e| agent_error("Volume restore", e))?;
 
@@ -1546,6 +1577,7 @@ pub async fn trigger_verify(
     let db = state.db.clone();
     let backup_type = req.backup_type.clone();
     let backup_id = req.backup_id;
+    let jwt_secret = state.config.jwt_secret.clone();
 
     // Run verification async
     tokio::spawn(async move {
@@ -1558,7 +1590,7 @@ pub async fn trigger_verify(
                 match row {
                     Ok(Some((domain, filename))) => {
                         let body = serde_json::json!({ "domain": domain, "filename": filename });
-                        agent.post("/backups/verify/site", Some(body)).await.map_err(|e| e.to_string())
+                        agent.post_long("/backups/verify/site", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await.map_err(|e| e.to_string())
                     }
                     Ok(None) => Err("Backup not found".to_string()),
                     Err(e) => {
@@ -1567,23 +1599,13 @@ pub async fn trigger_verify(
                     }
                 }
             }
-            "database" => {
-                let row = sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT db_type, db_name, filename FROM database_backups WHERE id = $1"
-                ).bind(backup_id).fetch_optional(&db).await;
-
-                match row {
-                    Ok(Some((db_type, db_name, filename))) => {
-                        let body = serde_json::json!({ "db_type": db_type, "db_name": db_name, "filename": filename });
-                        agent.post("/backups/verify/database", Some(body)).await.map_err(|e| e.to_string())
-                    }
-                    Ok(None) => Err("Database backup not found".to_string()),
-                    Err(e) => {
-                        tracing::warn!("DB error fetching database backup for verification: {e}");
-                        Err(format!("Database error: {e}"))
-                    }
-                }
-            }
+            "database" => match database_check_body(&db, &jwt_secret, backup_id).await {
+                Ok(body) => agent
+                    .post_long("/backups/verify/database", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
             "volume" => {
                 let row = sqlx::query_as::<_, (String, String)>(
                     "SELECT container_name, filename FROM volume_backups WHERE id = $1"
@@ -1592,7 +1614,7 @@ pub async fn trigger_verify(
                 match row {
                     Ok(Some((container_name, filename))) => {
                         let body = serde_json::json!({ "container_name": container_name, "filename": filename });
-                        agent.post("/backups/verify/volume", Some(body)).await.map_err(|e| e.to_string())
+                        agent.post_long("/backups/verify/volume", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await.map_err(|e| e.to_string())
                     }
                     Ok(None) => Err("Volume backup not found".to_string()),
                     Err(e) => {
@@ -1742,6 +1764,7 @@ pub async fn trigger_drill(
     let db = state.db.clone();
     let backup_type = req.backup_type.clone();
     let backup_id = req.backup_id;
+    let jwt_secret = state.config.jwt_secret.clone();
 
     // Run drill async. Uses post_long: a plain `post` caps the whole round trip at 60s,
     // but the agent-side restore this triggers is budgeted 220s (database) to 360s
@@ -1768,27 +1791,13 @@ pub async fn trigger_drill(
                     }
                 }
             }
-            "database" => {
-                let row = sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT db_type, db_name, filename FROM database_backups WHERE id = $1"
-                ).bind(backup_id).fetch_optional(&db).await;
-
-                match row {
-                    Ok(Some((db_type, db_name, filename))) => {
-                        let body = serde_json::json!({
-                            "db_type": db_type,
-                            "db_name": db_name,
-                            "filename": filename,
-                        });
-                        agent.post_long("/backups/drill/db", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS).await.map_err(|e| e.to_string())
-                    }
-                    Ok(None) => Err("Database backup not found".to_string()),
-                    Err(e) => {
-                        tracing::warn!("DB error fetching database backup for drill: {e}");
-                        Err(format!("Database error: {e}"))
-                    }
-                }
-            }
+            "database" => match database_check_body(&db, &jwt_secret, backup_id).await {
+                Ok(body) => agent
+                    .post_long("/backups/drill/db", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
             "volume" => {
                 let row = sqlx::query_as::<_, (String, String)>(
                     "SELECT container_name, filename FROM volume_backups WHERE id = $1"

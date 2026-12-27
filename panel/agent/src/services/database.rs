@@ -90,21 +90,7 @@ pub async fn create_database(
     };
 
     // Pull image if needed
-    use bollard::image::CreateImageOptions;
-    use tokio_stream::StreamExt;
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image,
-            ..Default::default()
-        }),
-        None,
-        None,
-    );
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            tracing::warn!("Image pull warning: {e}");
-        }
-    }
+    super::docker_apps::pull_for_create(&docker, image, None).await?;
 
     let container_name = format!("dockpanel-db-{name}");
 
@@ -384,6 +370,23 @@ pub async fn execute_query(
                 .arg("-c").arg(sql).arg("--csv");
         }
     }
+    // `env_file` stays alive in this frame until the child has finished.
+    let result = run_query(cmd, engine, start).await;
+    drop(env_file);
+    result
+}
+
+/// Run a prepared SQL client command and parse what it prints.
+///
+/// Shared by the container path above and the external-server path
+/// (`services::external_db::query`), so both get the same output cap, timeout
+/// and parsing. `engine` picks the parser: MariaDB/MySQL `--batch` prints TSV,
+/// `psql --csv` prints CSV.
+pub(crate) async fn run_query(
+    mut cmd: tokio::process::Command,
+    engine: &str,
+    start: std::time::Instant,
+) -> Result<QueryResult, String> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -580,13 +583,13 @@ fn parse_csv(output: &str) -> (Vec<String>, Vec<Vec<String>>) {
 /// backslashes, because it runs with `standard_conforming_strings = on` (the default
 /// since 9.1) and `\` there is an ordinary character. Backslashes are doubled first
 /// so the `''` produced by the quote pass is never re-escaped.
-fn mysql_string_escape(s: &str) -> String {
+pub(crate) fn mysql_string_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "''")
 }
 
 /// Escape a value for use inside a single-quoted SQL string literal, PostgreSQL rules.
 /// See [`mysql_string_escape`] for why the backslash is deliberately left alone.
-fn pg_string_escape(s: &str) -> String {
+pub(crate) fn pg_string_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 

@@ -19,6 +19,7 @@ use crate::auth::Claims;
 use crate::auth::ServerScope;
 use crate::error::{internal_error, err, agent_error, paginate, ApiError};
 use crate::models::Site;
+use crate::services::agent::AgentError;
 
 /// `SELECT s.*` over [`crate::helpers::SITE_CALLER_PREDICATE`] — the full-row read
 /// used by every per-site handler in this module. Built once; the predicate itself
@@ -415,39 +416,8 @@ pub async fn create(
         ));
     }
 
-    // Validate app_command: reject shell injection, newlines, and non-whitelisted prefixes
     if let Some(ref cmd) = body.app_command {
-        if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
-        }
-        let forbidden = ['`', '$', '|', ';', '&', '<', '>', '\\', '!', '{', '}'];
-        if cmd.chars().any(|c| forbidden.contains(&c)) {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command contains forbidden characters"));
-        }
-        if cmd.contains("..") {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain '..'"));
-        }
-        if cmd.len() > 1024 {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command too long"));
-        }
-        // Whitelist allowed command prefixes per runtime
-        if runtime == "node" {
-            let valid = cmd.starts_with("node ") || cmd.starts_with("npm ")
-                || cmd.starts_with("npx ") || cmd.starts_with("yarn ")
-                || cmd.starts_with("pnpm ") || !cmd.contains(' ');
-            if !valid {
-                return Err(err(StatusCode::BAD_REQUEST,
-                    "app_command for node must start with node/npm/npx/yarn/pnpm or be a bare filename"));
-            }
-        } else if runtime == "python" {
-            let valid = cmd.starts_with("python") || cmd.starts_with("gunicorn ")
-                || cmd.starts_with("uvicorn ") || cmd.starts_with("flask ")
-                || cmd.starts_with("django") || !cmd.contains(' ');
-            if !valid {
-                return Err(err(StatusCode::BAD_REQUEST,
-                    "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
-            }
-        }
+        validate_app_command(runtime, cmd)?;
     }
 
     if let Some(ref preset) = body.php_preset {
@@ -486,21 +456,7 @@ pub async fn create(
 
     // Auto-allocate port for node/python runtimes
     let effective_proxy_port = if (runtime == "node" || runtime == "python") && body.proxy_port.is_none() {
-        // Find the first free port in the 5000-5999 range, on THIS server. The
-        // uniqueness index behind it is `idx_sites_proxy_port_server`, scoped the
-        // same way; while it was global, this first-fit picked 5000 on every
-        // server whose own set was empty and the INSERT below rejected it as a
-        // duplicate domain.
-        let row: Option<(i32,)> = sqlx::query_as(
-            "SELECT s.port FROM generate_series(5000, 5999) AS s(port) \
-             WHERE s.port NOT IN (SELECT proxy_port FROM sites WHERE proxy_port IS NOT NULL AND server_id = $1) \
-             LIMIT 1"
-        )
-        .bind(server_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| internal_error("create sites", e))?;
-        row.map(|(p,)| p)
+        first_free_app_port(&mut tx, server_id).await?
     } else {
         body.proxy_port
     };
@@ -585,7 +541,8 @@ pub async fn create(
     let site_slot_reserved = reserve_reseller_site_slot(&state, claims.sub).await?;
 
     // Call agent to create nginx config
-    let agent_path = format!("/nginx/sites/{}", body.domain);
+    // new_site: the agent drops whatever an earlier site of this name left on disk.
+    let agent_path = format!("/nginx/sites/{}?new_site=true", body.domain);
     match agent.put(&agent_path, agent_body).await {
         Ok(_) => {
             emit_step(&logs, site_id, "nginx", "Configuring web server", "done", None);
@@ -614,16 +571,10 @@ pub async fn create(
                 .fetch_one(&state.db)
                 .await
                 .map_err(|e| internal_error("create sites", e))?;
+            let updated = own_account_for_new_site(&state, &agent, updated).await;
 
-            // GAP 50: Block direct external access to proxy port (only allow localhost via nginx)
             if let Some(port) = effective_proxy_port {
-                let _ = agent.post("/security/firewall/rules", Some(serde_json::json!({
-                    "port": port as u16,
-                    "proto": "tcp",
-                    "action": "deny",
-                    "from": null
-                }))).await;
-                tracing::info!("Auto-firewall: blocked external access to port {port} for {}", body.domain);
+                block_app_port(&agent, port, &body.domain).await;
             }
 
             tracing::info!("Site created: {} ({})", body.domain, runtime);
@@ -1710,6 +1661,15 @@ pub async fn switch_runtime(
     .await
     .map_err(|e| internal_error("switch runtime", e))?;
 
+    // A site that has just become PHP is a new PHP site: its code runs as an
+    // account of its own, not as the shared web user (GH #246). A switch to
+    // static leaves an existing site as it is: isolating one is its owner's call.
+    let updated = if target == "php" {
+        own_account_for_new_site(&state, &agent, updated).await
+    } else {
+        updated
+    };
+
     tracing::info!(
         "Runtime switched {} -> {} for {}",
         site.runtime,
@@ -1733,6 +1693,285 @@ pub async fn switch_runtime(
     .await;
 
     Ok(Json(updated))
+}
+
+/// What a node or python site may be started with. The agent checks again before
+/// it writes the unit; its refusal reaches the operator as a bare reference, so
+/// this is the one that explains.
+fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
+    if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
+    }
+    // '%' is a systemd specifier.
+    let forbidden = ['`', '$', '|', ';', '&', '<', '>', '\\', '!', '{', '}', '%'];
+    if cmd.chars().any(|c| forbidden.contains(&c)) {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command contains forbidden characters"));
+    }
+    if cmd.contains("..") {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain '..'"));
+    }
+    if cmd.len() > 1024 {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command too long"));
+    }
+    // Whitelist allowed command prefixes per runtime
+    if runtime == "node" {
+        let valid = cmd.starts_with("node ") || cmd.starts_with("npm ")
+            || cmd.starts_with("npx ") || cmd.starts_with("yarn ")
+            || cmd.starts_with("pnpm ") || !cmd.contains(' ');
+        if !valid {
+            return Err(err(StatusCode::BAD_REQUEST,
+                "app_command for node must start with node/npm/npx/yarn/pnpm or be a bare filename"));
+        }
+    } else if runtime == "python" {
+        let valid = cmd.starts_with("python") || cmd.starts_with("gunicorn ")
+            || cmd.starts_with("uvicorn ") || cmd.starts_with("flask ")
+            || cmd.starts_with("django") || !cmd.contains(' ');
+        if !valid {
+            return Err(err(StatusCode::BAD_REQUEST,
+                "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
+        }
+    }
+    Ok(())
+}
+
+/// The first free port in the 5000-5999 range on THIS server. The uniqueness index behind
+/// it is `idx_sites_proxy_port_server`, scoped the same way; while it was global,
+/// this first-fit picked 5000 on every server whose own set was empty and the
+/// write that followed rejected it as a duplicate domain.
+async fn first_free_app_port(
+    db: &mut sqlx::PgConnection,
+    server_id: Uuid,
+) -> Result<Option<i32>, ApiError> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT s.port FROM generate_series(5000, 5999) AS s(port) \
+         WHERE s.port NOT IN (SELECT proxy_port FROM sites WHERE proxy_port IS NOT NULL AND server_id = $1) \
+         LIMIT 1",
+    )
+    .bind(server_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("allocate app port", e))?;
+    Ok(row.map(|(p,)| p))
+}
+
+/// GAP 50: the app behind a proxying site is reached through nginx only.
+async fn block_app_port(agent: &crate::services::agent::AgentHandle, port: i32, domain: &str) {
+    let _ = agent.post("/security/firewall/rules", Some(serde_json::json!({
+        "port": port as u16,
+        "proto": "tcp",
+        "action": "deny",
+        "from": null
+    }))).await;
+    tracing::info!("Auto-firewall: blocked external access to port {port} for {domain}");
+}
+
+async fn unblock_app_port(agent: &crate::services::agent::AgentHandle, port: i32) {
+    let Ok(status) = agent.get("/security/firewall").await else { return };
+    for number in deny_rule_numbers(&status, port) {
+        let _ = agent.delete(&format!("/security/firewall/rules/{number}")).await;
+        tracing::info!("Auto-firewall: removed deny rule for port {port}");
+    }
+}
+
+/// The numbers of the deny rules on `port`, highest first: the firewall renumbers
+/// what follows a deleted rule. The agent names a rule's target `to`; this used to
+/// look for `port`, matched nothing and left every rule behind.
+fn deny_rule_numbers(status: &serde_json::Value, port: i32) -> Vec<u64> {
+    let target = format!("{port}/tcp");
+    let mut numbers: Vec<u64> = status
+        .get("rules")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|rule| {
+            rule.get("to").and_then(|v| v.as_str()) == Some(target.as_str())
+                && rule
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("deny"))
+        })
+        .filter_map(|rule| rule.get("number").and_then(|v| v.as_u64()))
+        .collect();
+    numbers.sort_unstable_by(|a, b| b.cmp(a));
+    numbers
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateAppRequest {
+    pub app_command: String,
+    /// Keeps the site's port when absent; a site that has none is given one.
+    pub proxy_port: Option<i32>,
+}
+
+/// PUT /api/sites/{id}/app — set a node or python site's start command and port.
+///
+/// It is also the only way to get an imported one served: a control-panel backup
+/// records neither, so the import leaves the site with files and nothing else.
+pub async fn update_app(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateAppRequest>,
+) -> Result<Json<Site>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("update app", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if site.runtime != "node" && site.runtime != "python" {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    }
+    // Writing the unit starts the app, which a disabled site must not do.
+    if !site.enabled {
+        return Err(err(StatusCode::BAD_REQUEST, "Enable the site before changing its app"));
+    }
+    if site.status == "creating" {
+        return Err(err(StatusCode::CONFLICT, "The site is still being created"));
+    }
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let command = body.app_command.trim().to_string();
+    if command.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command is required"));
+    }
+    validate_app_command(&site.runtime, &command)?;
+
+    // Only a port the caller is changing is judged: the one the site already has
+    // was accepted when it was set.
+    let requested = body.proxy_port.filter(|p| Some(*p) != site.proxy_port);
+    if let Some(port) = requested
+        && !is_safe_proxy_port(port)
+    {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "proxy_port must be between 1024 and 65535 and not a reserved/system port"));
+    }
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+
+    let mut tx = state.db.begin().await.map_err(|e| internal_error("update app", e))?;
+    let port = match requested.or(site.proxy_port) {
+        Some(port) => port,
+        None => {
+            let server_id = site.server_id.ok_or_else(|| {
+                err(StatusCode::CONFLICT, "This site is not associated with a server")
+            })?;
+            first_free_app_port(&mut tx, server_id)
+                .await?
+                .ok_or_else(|| err(StatusCode::CONFLICT, "No free app port left on this server"))?
+        }
+    };
+
+    // Written before the agent is asked, so that the port index refuses a port
+    // another site has while nothing on disk has moved yet. Committed only if the
+    // agent succeeds.
+    let updated: Site = sqlx::query_as(
+        "UPDATE sites SET app_command = $1, proxy_port = $2, status = 'active', updated_at = NOW() \
+         WHERE id = $3 RETURNING *",
+    )
+    .bind(&command)
+    .bind(port)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("idx_sites_proxy_port_server") {
+            err(StatusCode::CONFLICT, "That port is already in use by another site on this server")
+        } else {
+            internal_error("update app", e)
+        }
+    })?;
+
+    let mut agent_body = build_nginx_body(&updated);
+    agent_body["app_command"] = serde_json::json!(command);
+    // A site that never had a command never had a web server config either, and
+    // whatever an earlier site of its name left on disk is not this one's.
+    let first_time = site.app_command.is_none();
+    let agent_path = if first_time {
+        format!("/nginx/sites/{}?new_site=true", site.domain)
+    } else {
+        format!("/nginx/sites/{}", site.domain)
+    };
+
+    if let Err(e) = agent.put(&agent_path, agent_body).await {
+        // The agent writes the unit before the vhost: put the old one back so the
+        // app that runs is the one the row still describes.
+        if let Some(ref previous) = site.app_command {
+            let mut old_body = build_nginx_body(&site);
+            old_body["app_command"] = serde_json::json!(previous);
+            if let Err(e) = agent.put(&format!("/nginx/sites/{}", site.domain), old_body).await {
+                tracing::warn!("Could not restore {}'s app after a failed change: {e}", site.domain);
+            }
+        }
+        return Err(agent_error("App update", e));
+    }
+
+    tx.commit().await.map_err(|e| internal_error("update app", e))?;
+
+    if site.proxy_port != Some(port) {
+        if let Some(old) = site.proxy_port {
+            unblock_app_port(&agent, old).await;
+        }
+        block_app_port(&agent, port, &site.domain).await;
+    }
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "site.app_update",
+        Some("site"),
+        Some(&site.domain),
+        Some(&format!("port {port}: {command}")),
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AppStatusQuery {
+    /// Set right after a change, to let the app come up or die first.
+    #[serde(default)]
+    pub wait: bool,
+}
+
+/// GET /api/sites/{id}/app — is the site's app up, and what did it say.
+pub async fn app_status(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AppStatusQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("app status", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if site.runtime != "node" && site.runtime != "python" {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    }
+    let (Some(_), Some(port)) = (site.app_command.as_ref(), site.proxy_port) else {
+        return Ok(Json(serde_json::json!({ "state": "unconfigured", "log": [] })));
+    };
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+    let path = format!("/nginx/sites/{}/app?port={port}&wait={}", site.domain, query.wait);
+    match agent.get(&path).await {
+        Ok(status) => Ok(Json(status)),
+        // An agent from before this route.
+        Err(AgentError::Status(404, _)) => Ok(Json(serde_json::json!({ "state": "unknown", "log": [] }))),
+        Err(e) => Err(agent_error("App status", e)),
+    }
 }
 
 /// GET /api/php/versions — List available PHP versions (proxy to agent).
@@ -2109,12 +2348,13 @@ pub async fn remove(
     // databases are included, since they are still alive at this point.
     let predelete_dbs = crate::routes::backups::site_databases(&state, id).await;
     match agent
-        .post(
+        .post_long(
             &format!("/backups/{}/create", site.domain),
             Some(serde_json::json!({
                 "reason": "pre-delete",
                 "databases": predelete_dbs.specs,
             })),
+            crate::services::agent::DB_RESTORE_TIMEOUT_SECS,
         )
         .await
     {
@@ -2129,7 +2369,24 @@ pub async fn remove(
         ),
     }
 
-    // Remove database containers before CASCADE deletes the records.
+    // Flush Redis DB for this site if Redis cache was enabled
+    if site.redis_cache {
+        agent.post(
+            &format!("/nginx/sites/{}/redis/purge", site.domain),
+            Some(serde_json::json!({ "redis_db": site.redis_db })),
+        ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
+    }
+
+    remove_site_account(&state, &agent, &site).await;
+
+    // Remove nginx config + SSL + PHP pool + site files + logs
+    let agent_path = format!("/nginx/sites/{}", site.domain);
+    agent.delete(&agent_path).await
+        .map_err(|e| agent_error("Site removal", e))?;
+
+    // Remove database containers before CASCADE deletes the records, and only
+    // once the agent has removed the site: a removal that fails must not leave a
+    // site that is still listed without its databases.
     //
     // The NAME is selected alongside the container id, and rows without a
     // container are carried too: a dump directory is keyed by the database name
@@ -2144,6 +2401,9 @@ pub async fn remove(
     .await
     .unwrap_or_default();
 
+    // GH #225: a database on an external server has no container, so it is
+    // skipped here and its row goes with the cascade. Its data stays on that
+    // server: deleting a site/stack never drops a remote database.
     for (_, container_id) in &databases {
         let Some(container_id) = container_id.as_deref().filter(|c| !c.is_empty()) else {
             continue;
@@ -2155,60 +2415,8 @@ pub async fn remove(
 
     // GAP 50: Remove firewall rule for proxy port on site deletion
     if let Some(port) = site.proxy_port {
-        // Get current firewall rules and find the matching rule number to delete
-        if let Ok(fw_status) = agent.get("/security/firewall").await {
-            if let Some(rules) = fw_status.get("rules").and_then(|v| v.as_array()) {
-                for rule in rules {
-                    let rule_port = rule.get("port").and_then(|v| v.as_str()).unwrap_or("");
-                    let rule_action = rule.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                    if rule_port == format!("{port}/tcp") && rule_action.to_lowercase().contains("deny") {
-                        if let Some(num) = rule.get("number").and_then(|v| v.as_u64()) {
-                            let _ = agent.delete(&format!("/security/firewall/rules/{num}")).await;
-                            tracing::info!("Auto-firewall: removed deny rule for port {port}");
-                        }
-                    }
-                }
-            }
-        }
+        unblock_app_port(&agent, port).await;
     }
-
-    // Flush Redis DB for this site if Redis cache was enabled
-    if site.redis_cache {
-        agent.post(
-            &format!("/nginx/sites/{}/redis/purge", site.domain),
-            Some(serde_json::json!({ "redis_db": site.redis_db })),
-        ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
-    }
-
-    // Tear down the SFTP account (if any) BEFORE the site directory itself is
-    // removed below — detaching the bind mount and reverting ownership on a
-    // directory that is about to be deleted anyway is redundant work, but it
-    // keeps `deprovision`'s contract simple (it always leaves the box in a
-    // fully-reverted state) rather than growing a delete-vs-disable branch.
-    if site.sftp_enabled
-        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
-    {
-        let last_sftp_site: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
-        )
-        .bind(id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
-        if let Err(e) = agent.post(
-            &format!("/sftp/sites/{}/disable", site.domain),
-            Some(serde_json::json!({
-                "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0,
-            })),
-        ).await {
-            tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
-        }
-    }
-
-    // Remove nginx config + SSL + PHP pool + site files + logs
-    let agent_path = format!("/nginx/sites/{}", site.domain);
-    agent.delete(&agent_path).await
-        .map_err(|e| agent_error("Site removal", e))?;
 
     // Remove cron entries from system crontab before CASCADE deletes DB records
     let crons: Vec<(Uuid,)> = sqlx::query_as(
@@ -2589,7 +2797,13 @@ pub struct AddAliasBody {
     pub alias: String,
 }
 
-/// POST /api/sites/{id}/aliases — Add a domain alias.
+/// The zone of a `*.zone` wildcard alias, `None` for an ordinary name. It does not
+/// validate the zone; the caller does, with the same check as any domain.
+fn alias_wildcard_zone(alias: &str) -> Option<&str> {
+    alias.trim().strip_prefix("*.")
+}
+
+/// POST /api/sites/{id}/aliases — Add a domain alias (administrators: or a `*.zone` wildcard).
 pub async fn add_alias(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -2597,8 +2811,17 @@ pub async fn add_alias(
     headers: HeaderMap,
     Json(body): Json<AddAliasBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !is_valid_domain(&body.alias) {
-        return Err(err(StatusCode::BAD_REQUEST, "Invalid alias: must be a valid domain name"));
+    let wildcard_zone = alias_wildcard_zone(&body.alias);
+    if !is_valid_domain(wildcard_zone.unwrap_or(&body.alias)) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Invalid alias: must be a valid domain name, or *.domain for a wildcard",
+        ));
+    }
+    // A wildcard answers for every name under the zone that no other vhost names,
+    // so it is an administrator's decision, not a tenant's.
+    if wildcard_zone.is_some() && claims.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Only an administrator can add a wildcard alias"));
     }
 
     // This handler needs the host as a VALUE, not just as a handle, so it reads both
@@ -2622,7 +2845,21 @@ pub async fn add_alias(
     // live domain as an alias and hijack its traffic / intercept its ACME
     // HTTP-01 challenge. Reject reserved domains and any domain already served
     // by a site or git deployment on this server.
-    let alias = ensure_domain_available(&state, &body.alias, &headers, &claims.role).await?;
+    //
+    // A wildcard names a zone, not a host: the zone is usually the site's own
+    // domain, which `ensure_domain_available` rightly reports as taken. What a
+    // wildcard must not do is sit on a reserved zone (the panel's own host or
+    // `RESERVED_DOMAINS`); an exact name on any vhost still wins over it in nginx.
+    let alias = match wildcard_zone {
+        Some(zone) => {
+            let zone = domain_claim::normalise(zone);
+            if crate::routes::is_reserved_domain_for(&zone, &headers) {
+                return Err(err(StatusCode::FORBIDDEN, "This domain is reserved and cannot be used"));
+            }
+            format!("*.{zone}")
+        }
+        None => ensure_domain_available(&state, &body.alias, &headers, &claims.role).await?,
+    };
 
     let result = agent
         .post(
@@ -3012,8 +3249,9 @@ pub async fn clone_site(
     nginx_body["waf_enabled"] = serde_json::json!(source.waf_enabled);
     nginx_body["waf_mode"] = serde_json::json!(source.waf_mode);
 
-    agent.put(&format!("/nginx/sites/{target_domain}"), nginx_body).await
+    agent.put(&format!("/nginx/sites/{target_domain}?new_site=true"), nginx_body).await
         .map_err(|e| agent_error("Nginx config", e))?;
+    let new_site = own_account_for_new_site(&state, &agent, new_site).await;
 
     activity::log_activity(&state.db, claims.sub, &claims.email, "site.clone",
         Some("site"), Some(target_domain), Some(&source.domain), None, claims.key_id).await;
@@ -3496,6 +3734,18 @@ pub async fn rename_domain(
         .await
         .ok();
 
+    // The certificate moved with the domain but still names the OLD one: the
+    // agent renames a directory, it cannot re-issue. Browsers and the site's
+    // monitor reject it until a new one is issued, so the caller must be told
+    // instead of seeing a plain "ok". Only a certificate in the site's OWN
+    // directory counts: a DNS-01 wildcard (`ssl_cert_path` naming the zone) is
+    // untouched by the rename and keeps covering a name inside that zone.
+    let ssl_reissue_needed = site.ssl_enabled
+        && site
+            .ssl_cert_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(&format!("/etc/dockpanel/ssl/{old_domain}/")));
+
     tracing::info!("Domain renamed: {old_domain} → {new_domain}");
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "site.rename_domain",
@@ -3505,14 +3755,22 @@ pub async fn rename_domain(
 
     notifications::notify_panel(&state.db, Some(claims.sub),
         &format!("Domain renamed: {old_domain} → {new_domain}"),
-        renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated"),
-        "info", "site", Some(&format!("/sites/{id}")),
+        &if ssl_reissue_needed {
+            format!(
+                "{} The SSL certificate still names {old_domain}: issue a new one for {new_domain} from the SSL section of the site page.",
+                renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated."),
+            )
+        } else {
+            renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated").to_string()
+        },
+        if ssl_reissue_needed { "warning" } else { "info" }, "site", Some(&format!("/sites/{id}")),
     ).await;
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "old_domain": old_domain,
         "new_domain": new_domain,
+        "ssl_reissue_needed": ssl_reissue_needed,
     })))
 }
 
@@ -3873,6 +4131,243 @@ pub async fn purge_redis_cache(
     })))
 }
 
+/// Undo a half-finished `enable_sftp`, or a half-finished [`isolate_site`].
+///
+/// With `keep_account` the site already had its account before the failed step,
+/// so only the SFTP login is taken away again. Without it the agent created the
+/// account and re-owned the folder in the failed step, so a later failure must
+/// not leave an OS account behind a site the panel does not know about (or a
+/// site whose files belong to an account its PHP pool does not run as): the pool
+/// goes back to the web user first (only when the rebuild was attempted), then
+/// the agent teardown, then the DB row. Failures are logged; the original error is
+/// what the caller returns.
+async fn undo_account_step(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+    pool_touched: bool,
+    keep_account: bool,
+) {
+    let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) else {
+        return;
+    };
+    if pool_touched && !keep_account {
+        let mut before = site.clone();
+        before.sftp_uid = None;
+        before.sftp_gid = None;
+        if let Err(e) = agent.put(
+            &format!("/nginx/sites/{}", site.domain),
+            build_nginx_body(&before),
+        ).await {
+            tracing::warn!("Account undo: pool revert for {} failed: {e}", site.domain);
+        }
+    }
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+    )
+    .bind(site.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
+    if let Err(e) = agent.post(
+        &format!("/sftp/sites/{}/disable", site.domain),
+        Some(serde_json::json!({
+            "uid": uid, "gid": gid, "last_sftp_site": others == 0, "keep_account": keep_account,
+        })),
+    ).await {
+        tracing::warn!("Account undo: agent teardown for {} failed: {e}", site.domain);
+    }
+    let reset = if keep_account {
+        "UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1"
+    } else {
+        "UPDATE sites SET sftp_enabled = false, sftp_uid = NULL, sftp_gid = NULL, isolated = false, isolation_note = NULL, updated_at = NOW() WHERE id = $1"
+    };
+    if let Err(e) = sqlx::query(reset).bind(site.id).execute(&state.db).await {
+        tracing::warn!("Account undo: db reset for {} failed: {e}", site.domain);
+    }
+}
+
+/// Tear down a deleted site's account and its SFTP login, if it has any.
+///
+/// Runs BEFORE the site directory is removed: detaching the bind mount and
+/// reverting ownership on a directory that is about to go is redundant work, but
+/// it keeps `deprovision`'s contract simple (it always leaves the box fully
+/// reverted) rather than growing a delete-vs-disable branch. Best effort.
+pub(crate) async fn remove_site_account(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) {
+    let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) else {
+        return;
+    };
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+    )
+    .bind(site.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
+    if let Err(e) = agent.post(
+        &format!("/sftp/sites/{}/disable", site.domain),
+        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": others == 0 })),
+    ).await {
+        tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
+    }
+}
+
+/// How long the agent may take to hand an existing site's files to its account.
+const ACCOUNT_TIMEOUT_SECS: u64 = 900;
+
+/// What the agent says about a site's account, read from the server.
+#[derive(serde::Deserialize)]
+struct SiteAccount {
+    /// The account the site really has: not the requested one when an earlier
+    /// call made it and its answer never got here.
+    uid: i32,
+    gid: i32,
+    isolated: bool,
+    reason: Option<String>,
+}
+
+/// Give the site the account `uid`/`gid` if it has none, and close its folder.
+async fn ask_for_account(
+    agent: &crate::services::agent::AgentHandle,
+    domain: &str,
+    uid: i32,
+    gid: i32,
+) -> Result<SiteAccount, ApiError> {
+    let reply = agent
+        .post_long(
+            &format!("/sftp/sites/{domain}/account"),
+            Some(serde_json::json!({ "uid": uid, "gid": gid })),
+            ACCOUNT_TIMEOUT_SECS,
+        )
+        .await
+        .map_err(|e| match e {
+            AgentError::Status(404, _) => err(
+                StatusCode::CONFLICT,
+                "The agent on this server is too old to give a site its own account. Update it first.",
+            ),
+            e => agent_error("Site account", e),
+        })?;
+    serde_json::from_value(reply).map_err(|e| internal_error("site account reply", e))
+}
+
+/// Ask the server whether a site with an account is isolated, and record it.
+async fn record_isolation(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) -> Result<Site, ApiError> {
+    let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) else {
+        return Ok(site.clone());
+    };
+    let now = ask_for_account(agent, &site.domain, uid, gid).await?;
+    sqlx::query_as::<_, Site>(
+        "UPDATE sites SET isolated = $1, isolation_note = $2, updated_at = NOW() WHERE id = $3 RETURNING *",
+    )
+    .bind(now.isolated)
+    .bind(now.reason)
+    .bind(site.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("site isolation", e))
+}
+
+/// Give a site its own OS account, so its code runs as a uid of its own and no
+/// other account can enter its folder (GH #246). No SFTP login comes with it.
+///
+/// Safe to repeat, and also the way to close the folder of a site whose account
+/// is older. Returns the row as it now is; `isolated` / `isolation_note` hold
+/// what the server said. The uid comes from `sftp_id_seq`, as for SFTP.
+pub(crate) async fn isolate_site(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) -> Result<Site, ApiError> {
+    let had_account = site.sftp_uid.is_some() && site.sftp_gid.is_some();
+    let (uid, gid) = match (site.sftp_uid, site.sftp_gid) {
+        (Some(uid), Some(gid)) => (uid, gid),
+        _ => {
+            let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| internal_error("allocate site uid", e))?;
+            (allocated, allocated)
+        }
+    };
+
+    let account = ask_for_account(agent, &site.domain, uid, gid).await?;
+    // Only an account this call made is taken away again when a later step fails.
+    let created = !had_account && account.uid == uid;
+    let mut half = site.clone();
+    (half.sftp_uid, half.sftp_gid) = (Some(account.uid), Some(account.gid));
+
+    // The row as it is now: the hand-over of a large site takes a while.
+    let updated = match sqlx::query_as::<_, Site>(
+        "UPDATE sites SET sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3 RETURNING *",
+    )
+    .bind(account.uid)
+    .bind(account.gid)
+    .bind(site.id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(row)) => row,
+        other => {
+            if created {
+                undo_account_step(state, agent, &half, false, false).await;
+            }
+            return Err(match other {
+                Err(e) => internal_error("site account", e),
+                Ok(_) => err(StatusCode::NOT_FOUND, "Site not found"),
+            });
+        }
+    };
+
+    // The pool takes the new owner on the next vhost rebuild.
+    if let Err(e) = agent.put(
+        &format!("/nginx/sites/{}", updated.domain),
+        build_nginx_body(&updated),
+    ).await {
+        if created {
+            undo_account_step(state, agent, &updated, true, false).await;
+        }
+        return Err(agent_error("Site account pool rebuild", e));
+    }
+    resync_site_crons(&state.db, agent, updated.id, &updated.domain).await;
+    tracing::info!("{} now runs as its own account (uid={})", updated.domain, account.uid);
+    // Asked again now that the pool is in place: the first answer predates it.
+    record_isolation(state, agent, &updated).await
+}
+
+/// A new site starts with its own account (GH #246). Not fatal: when it cannot
+/// be made the site works as it did before, on the shared web user, and the
+/// operator is told so.
+pub(crate) async fn own_account_for_new_site(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: Site,
+) -> Site {
+    let (site, problem) = match isolate_site(state, agent, &site).await {
+        Ok(owned) if owned.isolated => return owned,
+        Ok(owned) => {
+            let note = owned.isolation_note.clone().unwrap_or_default();
+            (owned, note)
+        }
+        Err(e) => (site, e.1.0.to_string()),
+    };
+    tracing::warn!("{} is not isolated: {problem}", site.domain);
+    notifications::notify_panel(
+        &state.db, Some(site.user_id),
+        &format!("{} is not isolated", site.domain),
+        "The site could not be shut off from the other sites on this server. Use Isolate on the site, or see the panel log.",
+        "warning", "site", Some(&format!("/sites/{}", site.id)),
+    ).await;
+    site
+}
+
 /// POST /api/sites/{id}/sftp/enable — Provision a per-site SFTP account.
 ///
 /// The one explicit, operator-triggered step that re-owns an existing site's
@@ -3908,24 +4403,37 @@ pub async fn enable_sftp(
 
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| internal_error("allocate sftp uid", e))?;
-    let (uid, gid) = (allocated, allocated);
+    // A site that has its own account (every new PHP site, see
+    // `isolate_site`) gets only the login; any other gets both.
+    let had_account = site.sftp_uid.is_some() && site.sftp_gid.is_some();
+    let (uid, gid) = match (site.sftp_uid, site.sftp_gid) {
+        (Some(uid), Some(gid)) => (uid, gid),
+        _ => {
+            let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| internal_error("allocate sftp uid", e))?;
+            (allocated, allocated)
+        }
+    };
 
     agent.post(
         &format!("/sftp/sites/{}/enable", site.domain),
         Some(serde_json::json!({ "uid": uid, "gid": gid })),
     ).await.map_err(|e| agent_error("SFTP enable", e))?;
 
-    sqlx::query("UPDATE sites SET sftp_enabled = true, sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3")
+    if let Err(e) = sqlx::query("UPDATE sites SET sftp_enabled = true, sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3")
         .bind(uid)
         .bind(gid)
         .bind(id)
         .execute(&state.db)
         .await
-        .map_err(|e| internal_error("enable sftp", e))?;
+    {
+        let mut half = site.clone();
+        (half.sftp_uid, half.sftp_gid) = (Some(uid), Some(gid));
+        undo_account_step(&state, &agent, &half, false, had_account).await;
+        return Err(internal_error("enable sftp", e));
+    }
 
     // Rebuild the vhost so the PHP-FPM pool picks up the new owner — mirrors
     // the redis toggle's own "rebuild the FULL vhost" step, for the same
@@ -3934,11 +4442,20 @@ pub async fn enable_sftp(
     updated_site.sftp_enabled = true;
     updated_site.sftp_uid = Some(uid);
     updated_site.sftp_gid = Some(gid);
-    agent.put(
+    if let Err(e) = agent.put(
         &format!("/nginx/sites/{}", site.domain),
         build_nginx_body(&updated_site),
-    ).await.map_err(|e| agent_error("SFTP nginx/pool rebuild", e))?;
+    ).await {
+        let mut half = site.clone();
+        (half.sftp_uid, half.sftp_gid) = (Some(uid), Some(gid));
+        undo_account_step(&state, &agent, &half, true, had_account).await;
+        return Err(agent_error("SFTP nginx/pool rebuild", e));
+    }
     resync_site_crons(&state.db, &agent, id, &site.domain).await;
+    // The login stands whether or not this can be read.
+    if let Err((_, e)) = record_isolation(&state, &agent, &updated_site).await {
+        tracing::warn!("Isolation of {} not recorded: {}", site.domain, e.0);
+    }
 
     let ip = crate::routes::client_ip(&headers);
     tracing::info!("SFTP enabled for {} (uid={uid})", site.domain);
@@ -3956,8 +4473,8 @@ pub async fn enable_sftp(
     Ok(Json(serde_json::json!({ "ok": true, "sftp_enabled": true })))
 }
 
-/// POST /api/sites/{id}/sftp/disable — Tear down a site's SFTP account and
-/// revert its content directory back to the shared `www-data` identity.
+/// POST /api/sites/{id}/sftp/disable — Switch a site's SFTP login off. The site
+/// keeps its own account (its files and PHP pool), see `isolate_site`.
 pub async fn disable_sftp(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -3994,28 +4511,14 @@ pub async fn disable_sftp(
     .await
     .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
 
-    // Revert the PHP-FPM pool (and reload it) BEFORE tearing down the SFTP
-    // account — live-verified this ordering matters: `userdel` refuses to
-    // remove a uid with a running process, and the OLD pool's workers are
-    // still alive under the SFTP uid at this point. `php-fpm reload` starts
-    // fresh www-data-owned workers and gracefully stops the old ones, so by
-    // the time the agent's disable endpoint runs, nothing is running as the
-    // uid it is about to delete. The other order (userdel first) silently
-    // failed the account/group removal every time, with no error surfaced
-    // anywhere — `deprovision()`'s userdel/groupdel calls are themselves
-    // best-effort (matching every other cleanup step in that function), so
-    // the failure produced a clean "disabled" response over a half-torn-down
-    // box.
-    let mut updated_site = site.clone();
-    updated_site.sftp_enabled = false;
-    agent.put(
-        &format!("/nginx/sites/{}", site.domain),
-        build_nginx_body(&updated_site),
-    ).await.map_err(|e| agent_error("SFTP nginx/pool revert", e))?;
-
+    // Only the login goes. The site keeps its own account: its files stay its
+    // own and its PHP-FPM pool keeps running as it, so there is no pool to revert
+    // and no uid to wait out (GH #246).
     agent.post(
         &format!("/sftp/sites/{}/disable", site.domain),
-        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0 })),
+        Some(serde_json::json!({
+            "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0, "keep_account": true,
+        })),
     ).await.map_err(|e| agent_error("SFTP disable", e))?;
 
     sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
@@ -4375,9 +4878,9 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
     if site.runtime == "proxy" || site.runtime == "node" || site.runtime == "python" {
         body["proxy_port"] = serde_json::json!(site.proxy_port);
     }
-    if site.sftp_enabled
-        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
-    {
+    // The account, not the SFTP login, decides who the pool runs as: every site
+    // with its own account runs as it (GH #246).
+    if let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) {
         // Backend and agent are separate binaries — this naming convention is
         // duplicated (not shared code) on the agent side in
         // `services::sftp_accounts::{sftp_username, sftp_groupname}`, which is
@@ -4741,6 +5244,20 @@ mod tests {
         assert!(is_safe_proxy_port(5001));
         assert!(is_safe_proxy_port(65535));
     }
+
+    #[test]
+    fn a_wildcard_alias_names_its_zone_and_the_zone_is_checked_as_a_domain() {
+        assert_eq!(alias_wildcard_zone("*.example.com"), Some("example.com"));
+        assert_eq!(alias_wildcard_zone("example.com"), None);
+        assert_eq!(alias_wildcard_zone("a.*.example.com"), None);
+        // The caller validates the zone like any domain: a bare TLD, a second
+        // star, a regex name or an empty zone never pass.
+        for bad in ["*.com", "*.", "**.example.com", "*.*.example.com", "*.~x.example.com"] {
+            let zone = alias_wildcard_zone(bad).unwrap_or(bad);
+            assert!(!is_valid_domain(zone), "{bad} reached nginx");
+        }
+        assert!(is_valid_domain(alias_wildcard_zone("*.example.co.uk").unwrap()));
+    }
 }
 
 #[cfg(test)]
@@ -4765,5 +5282,21 @@ mod site_dir_pattern_tests {
     #[test]
     fn the_domain_is_one_whole_path_component() {
         assert_eq!(site_dir_pattern("a.test"), r"/var/www/a\.test($|[^A-Za-z0-9._-])");
+    }
+}
+
+#[cfg(test)]
+mod deny_rule_tests {
+    use super::deny_rule_numbers;
+
+    #[test]
+    fn only_this_ports_deny_rules_in_the_agents_shape() {
+        let status = serde_json::json!({ "rules": [
+            { "number": 1, "to": "5000/tcp", "action": "ALLOW IN", "from": "Anywhere" },
+            { "number": 2, "to": "5000/tcp", "action": "DENY IN", "from": "Anywhere" },
+            { "number": 3, "to": "50000/tcp", "action": "DENY IN", "from": "Anywhere" },
+            { "number": 4, "to": "5000/tcp", "action": "DENY IN", "from": "10.0.0.1" },
+        ]});
+        assert_eq!(deny_rule_numbers(&status, 5000), vec![4, 2]);
     }
 }

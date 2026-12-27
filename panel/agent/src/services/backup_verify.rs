@@ -1,4 +1,5 @@
 use crate::safe_cmd::{safe_command, DockerEnvFile};
+use crate::services::encryption;
 
 #[derive(serde::Serialize)]
 pub struct VerificationResult {
@@ -122,6 +123,7 @@ pub async fn verify_db_backup(
     db_type: &str,
     db_name: &str,
     filename: &str,
+    encryption_key: Option<&str>,
 ) -> Result<VerificationResult, String> {
     let start = std::time::Instant::now();
     let mut checks = Vec::new();
@@ -150,17 +152,39 @@ pub async fn verify_db_backup(
     let container_name = format!("dockpanel-verify-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let test_password = "verify_test_pass_12345";
 
-    // Check 2: Spin up temporary database container and restore
-    let restore_ok = match db_type {
-        "mysql" | "mariadb" => verify_mysql_restore(&backup_path, &container_name, db_name, test_password, &mut checks).await,
-        "postgres" | "postgresql" => verify_postgres_restore(&backup_path, &container_name, db_name, test_password, &mut checks).await,
-        _ => {
-            checks.push(VerificationCheck {
-                name: "restore".into(),
-                passed: false,
-                message: format!("Unsupported DB type for verification: {db_type}"),
-            });
-            false
+    // Check 2: an encrypted dump is verified through a temporary plaintext copy.
+    let plaintext = encryption::plaintext_of(&backup_path, encryption_key).await;
+    match &plaintext {
+        Ok(Some(_)) => checks.push(VerificationCheck {
+            name: "decrypt".into(),
+            passed: true,
+            message: "Integrity tag valid, backup decrypted".into(),
+        }),
+        Ok(None) => {}
+        Err(e) => checks.push(VerificationCheck {
+            name: "decrypt".into(),
+            passed: false,
+            message: e.clone(),
+        }),
+    }
+
+    // Check 3: Spin up temporary database container and restore
+    let restore_ok = match &plaintext {
+        Err(_) => false,
+        Ok(copy) => {
+            let dump = copy.as_ref().map_or(backup_path.as_str(), |c| c.path());
+            match db_type {
+                "mysql" | "mariadb" => verify_mysql_restore(dump, &container_name, db_name, test_password, &mut checks).await,
+                "postgres" | "postgresql" => verify_postgres_restore(dump, &container_name, db_name, test_password, &mut checks).await,
+                _ => {
+                    checks.push(VerificationCheck {
+                        name: "restore".into(),
+                        passed: false,
+                        message: format!("Unsupported DB type for verification: {db_type}"),
+                    });
+                    false
+                }
+            }
         }
     };
 
@@ -190,6 +214,8 @@ async fn verify_mysql_restore(
     password: &str,
     checks: &mut Vec<VerificationCheck>,
 ) -> bool {
+    // MySQL's own server for a mysqldump file (external MySQL, GH #225).
+    let scratch = crate::services::external_db::mysql_scratch(backup_path).await;
     // Start temp MySQL container. Bootstrap credential via --env-file, not
     // `-e KEY=value`: see `DockerEnvFile`.
     let run_env_file = match DockerEnvFile::new(&[
@@ -209,7 +235,7 @@ async fn verify_mysql_restore(
     let start_ok = safe_command("docker")
         .arg("run").arg("-d").arg("--name").arg(container_name)
         .arg("--env-file").arg(run_env_file.path())
-        .args(["--memory=256m", "mariadb:11"])
+        .args([scratch.memory, scratch.image])
         .output()
         .await
         .map(|o| o.status.success())
@@ -236,13 +262,15 @@ async fn verify_mysql_restore(
         }
     };
 
-    // Wait for MySQL to be ready (up to 40s)
+    // Wait for the server to be ready
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..scratch.ready_secs {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let check = safe_command("docker")
             .arg("exec").arg("--env-file").arg(exec_env_file.path())
-            .args([container_name, "mariadb", "-u", "root", "-e", "SELECT 1"])
+            .args([container_name, scratch.client, "-u", "root"])
+            .args(scratch.probe_args)
+            .args(["-e", "SELECT 1"])
             .output()
             .await;
         if check.map(|o| o.status.success()).unwrap_or(false) {
@@ -254,7 +282,7 @@ async fn verify_mysql_restore(
     checks.push(VerificationCheck {
         name: "temp_container".into(),
         passed: ready,
-        message: if ready { "Temporary MySQL container ready".into() } else { "MySQL container failed to start within 40s".into() },
+        message: if ready { "Temporary MySQL container ready".into() } else { format!("{} container failed to start within {}s", scratch.image, scratch.ready_secs) },
     });
 
     if !ready {
@@ -278,7 +306,7 @@ async fn verify_mysql_restore(
                         safe_command("docker")
                             .arg("exec").arg("-i")
                             .arg("--env-file").arg(exec_env_file.path())
-                            .args([container_name, "mariadb", "-u", "root", db_name])
+                            .args([container_name, scratch.client, "-u", "root", db_name])
                             .stdin(stdout.into_owned_fd().unwrap())
                             .output(),
                     )
@@ -319,7 +347,7 @@ async fn verify_mysql_restore(
     let table_count = safe_command("docker")
         .arg("exec").arg("--env-file").arg(exec_env_file.path())
         .args([
-            container_name, "mariadb", "-u", "root", db_name,
+            container_name, scratch.client, "-u", "root", db_name,
             "-e", "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()",
             "--batch", "--skip-column-names",
         ])
@@ -346,6 +374,8 @@ async fn verify_postgres_restore(
     password: &str,
     checks: &mut Vec<VerificationCheck>,
 ) -> bool {
+    // At least the dump's own PostgreSQL major (GH #225: external servers).
+    let scratch_image = crate::services::external_db::pg_scratch_image(backup_path).await;
     // Start temp PostgreSQL container. Bootstrap credential via --env-file,
     // not `-e KEY=value`: see `DockerEnvFile`.
     let run_env_file = match DockerEnvFile::new(&[
@@ -366,7 +396,7 @@ async fn verify_postgres_restore(
     let start_ok = safe_command("docker")
         .arg("run").arg("-d").arg("--name").arg(container_name)
         .arg("--env-file").arg(run_env_file.path())
-        .args(["--memory=256m", "postgres:16-alpine"])
+        .arg("--memory=256m").arg(&scratch_image)
         .output()
         .await
         .map(|o| o.status.success())
@@ -515,10 +545,10 @@ pub async fn verify_volume_backup(
     let start = std::time::Instant::now();
     let mut checks = Vec::new();
 
-    if !is_valid_name(container_name) {
+    if !super::volume_backup::is_valid_docker_name(container_name) {
         return Err("Invalid container name".to_string());
     }
-    if !is_valid_name(filename) {
+    if filename.len() > 255 || !super::volume_backup::is_safe_filename(filename) {
         return Err("Invalid filename".to_string());
     }
 

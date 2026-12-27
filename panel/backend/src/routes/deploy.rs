@@ -235,14 +235,8 @@ pub async fn trigger(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    // Check for active critical/major incidents — block deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of this site's own monitor blocks the deploy
+    if crate::helpers::site_has_open_incident(&state.db, id).await {
         return Err(err(StatusCode::CONFLICT,
             "Deploy blocked: active critical/major incident in progress. Resolve the incident first."));
     }
@@ -457,14 +451,8 @@ pub async fn webhook(
         None => (String::new(), None),
     };
 
-    // Check for active critical/major incidents — skip webhook deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of this site's own monitor skips the webhook deploy
+    if crate::helpers::site_has_open_incident(&state.db, site_id).await {
         tracing::warn!("Deploy blocked for {domain}: active incident in progress");
         return Ok(Json(serde_json::json!({ "ok": false, "message": "Deploy skipped: active incident" })));
     }
@@ -499,6 +487,21 @@ pub async fn webhook(
     Ok(Json(serde_json::json!({ "ok": true, "message": "Deployment triggered" })))
 }
 
+/// Whether a deploy of this site has ever succeeded. A failed read is "no": the
+/// agent then refuses to write over files it cannot account for.
+async fn has_deployed(db: &sqlx::PgPool, site_id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deploy_logs WHERE site_id = $1 AND status = 'success')",
+    )
+    .bind(site_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("Could not read the deploy history of site {site_id}: {e}");
+        false
+    })
+}
+
 /// Execute a deployment: git clone/pull + run script.
 async fn execute_deploy(
     db: &sqlx::PgPool,
@@ -509,9 +512,10 @@ async fn execute_deploy(
     triggered_by: &str,
 ) -> Result<DeployLog, ApiError> {
     // Pre-deploy backup: snapshot before deploying (best-effort, don't block deploy on failure)
-    let _ = agent.post(
+    let _ = agent.post_long(
         &format!("/backups/{}/create", domain),
         Some(serde_json::json!({"reason": "pre-deploy"})),
+        crate::services::agent::BACKUP_OP_TIMEOUT_SECS,
     ).await;
     tracing::info!("Pre-deploy backup requested for {domain}");
 
@@ -552,6 +556,9 @@ async fn execute_deploy(
             "deploy_script": deploy_script,
             "script_as_root": script_as_root,
             "key_path": config.deploy_key_path,
+            // Lets the agent take up a checkout whose repository it does not
+            // have (a restored backup) instead of refusing a folder with files.
+            "redeploy": has_deployed(db, site_id).await,
         });
         agent
             .post("/deploy/run", Some(agent_body))
@@ -588,7 +595,7 @@ async fn execute_deploy(
                 tracing::warn!("Auto-rollback: suspicious backup filename '{filename}' for {domain}, skipping");
             } else {
                 let restore_path = format!("/backups/{}/restore/{}", domain, filename);
-                match agent.post(&restore_path, None::<serde_json::Value>).await {
+                match agent.post_long(&restore_path, None::<serde_json::Value>, crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
                     Ok(_) => tracing::info!("Auto-rollback: restored {filename} for {domain} after failed deploy"),
                     Err(e) => tracing::warn!("Auto-rollback failed for {domain}: {e}"),
                 }
