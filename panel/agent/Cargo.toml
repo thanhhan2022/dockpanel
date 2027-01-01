@@ -1,6 +1,6 @@
 [package]
 name = "dockpanel-agent"
-version = "2.273.5"
+version = "2.275.0"
 license = "AGPL-3.0-only"
 edition = "2024"
 
@@ -37,6 +37,8 @@ sha2 = "0.11"
 hmac = "0.13"
 subtle = "2"
 hex = "0.4"
+# Offline IP-to-country lookups for site analytics (services::geoip).
+maxminddb = "0.34"
 base64 = "0.22"
 rand = "0.9"
 rustix = { version = "1", features = ["termios", "pty", "fs", "process"] }

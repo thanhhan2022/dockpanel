@@ -1,6 +1,6 @@
 # How DockPanel Is Tested
 
-> **Reflects v2.273.5.** The version stamp, the template count and every
+> **Reflects v2.275.0.** The version stamp, the template count and every
 > assertion total on this page are checked against the source by
 > `tests/docs-claims-pin-e2e.sh`, so this page cannot quietly fall behind the
 > code it describes.
@@ -401,13 +401,14 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-ten suites, **5517 assertions**, all green at the current commit:
+survivable. Two-hundred-twelve suites, **5569 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
 | `external-db-servers-pin-e2e.sh` | 62 |
 | `sftp-accounts-pin-e2e.sh` | 111 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
+| `site-analytics-pin-e2e.sh` | 23 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
 | `resource-mutation-audit-log-pin-e2e.sh` | 48 |
 | `carry-sweep-pin-e2e.sh` | 89 |
@@ -419,7 +420,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `git-deploy-sandbox-pin-e2e.sh` | 56 |
 | `git-deploy-volumes-pin-e2e.sh` | 29 |
 | `ssl-correctness-pin-e2e.sh` | 97 |
-| `dns01-renewal-pin-e2e.sh` | 63 |
+| `dns01-renewal-pin-e2e.sh` | 70 |
 | `acme-account-identity-pin-e2e.sh` | 20 |
 | `nginx-listen-pin-e2e.sh` | 25 |
 | `rpm-install-pin-e2e.sh` | 71 |
@@ -442,7 +443,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `backup-lands-pin-e2e.sh` | 65 |
 | `migration-analyze-async-pin-e2e.sh` | 28 |
 | `php-install-from-picker-pin-e2e.sh` | 43 |
-| `provision-log-ownership-pin-e2e.sh` | 41 |
+| `provision-log-ownership-pin-e2e.sh` | 44 |
 | `backup-truth-pin-e2e.sh` | 54 |
 | `scheme-and-import-pin-e2e.sh` | 33 |
 | `domain-claim-pin-e2e.sh` | 56 |
@@ -481,7 +482,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `install-integrity-pin-e2e.sh` | 58 |
 | `apt-lock-wait-pin-e2e.sh` | 11 |
 | `ufw-enable-ssh-pin-e2e.sh` | 11 |
-| `ship-gate-pin-e2e.sh` | 19 |
+| `ship-gate-pin-e2e.sh` | 20 |
 | `app-template-images-pin-e2e.sh` | 26 |
 | `app-volume-ownership-pin-e2e.sh` | 39 |
 | `theme-contrast-pin-e2e.sh` | 27 |
@@ -490,7 +491,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `alert-resolve-scope-pin-e2e.sh` | 48 |
 | `alert-controls-pin-e2e.sh` | 54 |
 | `lockdown-door-census-pin-e2e.sh` | 23 |
-| `app-data-persistence-pin-e2e.sh` | 39 |
+| `app-data-persistence-pin-e2e.sh` | 43 |
 | `deploy-approval-reachable-pin-e2e.sh` | 44 |
 | `template-domain-env-pin-e2e.sh` | 23 |
 | `update-dead-image-pin-e2e.sh` | 16 |
@@ -595,7 +596,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `mail-smtps-webmail-pin-e2e.sh` | 13 |
 | `selinux-pipe-capture-pin-e2e.sh` | 19 |
 | `backup-live-sqlite-and-tar-exit1-pin-e2e.sh` | 14 |
-| `backend-long-ops-timeout-pin-e2e.sh` | 19 |
+| `backend-long-ops-timeout-pin-e2e.sh` | 29 |
 | `stack-database-backups-pin-e2e.sh` | 11 |
 | `backup-verifier-drain-pin-e2e.sh` | 7 |
 | `backup-verifier-error-alert-pin-e2e.sh` | 3 |
@@ -615,6 +616,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `image-tool-install-pin-e2e.sh` | 7 |
 | `geo-ip-lookup-pin-e2e.sh` | 12 |
 | `latest-release-lookup-pin-e2e.sh` | 19 |
+| `git-deploy-dockerfile-precedence-pin-e2e.sh` | 4 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
@@ -685,7 +687,7 @@ repository runs in no job and is not exempt by name with its reason.
 
 - Static musl binaries for amd64 and arm64 — zero glibc dependency, so a distro's
   libc version cannot break the loader.
-- SPDX SBOMs for all three crates, `checksums.txt`, and **keyless Sigstore
+- SPDX SBOMs for all four crates, `checksums.txt`, and **keyless Sigstore
   signatures** (`.sig` + `.pem` per asset).
 - **Post-publish smoke tests that download the published binaries and run
   them** on Debian 11, 12 and 13, Ubuntu 20.04, 22.04 and 24.04, Rocky 9,

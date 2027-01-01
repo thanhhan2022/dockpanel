@@ -496,16 +496,46 @@ pub fn patch_symlink_guard(body: &str, domain: &str) -> Option<String> {
 /// Retrofit [`patch_symlink_guard`] onto site vhosts already on disk. Without it
 /// a site keeps serving, through a link its own user made, a file that user
 /// cannot read (measured: another site's file, 200), until something re-renders
-/// its vhost. A disabled site's parked vhost comes back as it was, so it is
-/// patched too.
+/// its vhost.
 pub async fn retrofit_symlink_guard() {
+    retrofit_vhosts(&live_and_parked_dirs(), patch_symlink_guard, "symlink guard").await;
+}
+
+/// What a JS Challenge vhost answered with before [`CHALLENGE_PAGE`].
+const OLD_CHALLENGE: &str = "    if ($bot_challenge) {\n        return 200 '<!DOCTYPE html><html><head><title>Verifying</title><script>document.cookie=\"dp_verified=1;path=/;max-age=86400\";location.reload();</script></head><body>Verifying browser...</body></html>';\n    }\n";
+
+/// The JS Challenge answer the three site templates include. It is a 202, not a
+/// 200: the access log has to tell it from the page itself (`services::analytics`).
+const CHALLENGE_PAGE: &str = include_str!("../templates/nginx/challenge.conf");
+
+/// Give a vhost written before [`CHALLENGE_PAGE`] the current answer. The old
+/// one was sent as `application/octet-stream` on a name without an extension,
+/// and it also answered the certificate authority. 2.274.3 wrote the current one
+/// with status 200.
+pub fn patch_challenge_page(body: &str, _domain: &str) -> Option<String> {
+    let with_200 = CHALLENGE_PAGE.replace("return 202 '", "return 200 '");
+    [OLD_CHALLENGE, with_200.as_str()]
+        .into_iter()
+        .find(|old| body.contains(old))
+        .map(|old| body.replace(old, CHALLENGE_PAGE))
+}
+
+/// Retrofit [`patch_challenge_page`] onto site vhosts already on disk: nothing
+/// re-renders them on upgrade.
+pub async fn retrofit_challenge_page() {
+    retrofit_vhosts(&live_and_parked_dirs(), patch_challenge_page, "JS Challenge page").await;
+}
+
+/// Where site vhosts live, disabled sites' parked ones included: those come
+/// back as they were.
+fn live_and_parked_dirs() -> Vec<&'static str> {
     let uses_sites_enabled = std::path::Path::new("/etc/nginx/sites-enabled").is_dir();
     let mut dirs = vec![sites_dir_for(uses_sites_enabled)];
     let parked = parked_dir_for(uses_sites_enabled);
     if !dirs.contains(&parked) {
         dirs.push(parked);
     }
-    retrofit_vhosts(&dirs, patch_symlink_guard, "symlink guard").await;
+    dirs
 }
 
 /// Rewrite the site vhosts `patch` has something to add to, keeping the result
@@ -712,6 +742,9 @@ fn detect_bind_ip() -> String {
 /// Initialize Tera templates with embedded nginx templates.
 pub fn init_templates() -> Arc<Tera> {
     let mut tera = Tera::default();
+
+    tera.add_raw_template("challenge.conf", CHALLENGE_PAGE)
+        .expect("Failed to load challenge.conf template");
 
     tera.add_raw_template("http.conf", include_str!("../templates/nginx/http.conf"))
         .expect("Failed to load http.conf template");
@@ -1221,10 +1254,146 @@ pub fn render_site_config(
     // not mention them, so they are read back from the file about to be
     // overwritten; otherwise any settings change, certificate renewal or deploy
     // dropped them.
-    let aliases = std::fs::read_to_string(vhost_target(domain).path())
-        .map(|body| server_aliases_in(&body, domain))
-        .unwrap_or_default();
-    render_site_config_with(templates, domain, config, &aliases)
+    let current = std::fs::read_to_string(vhost_target(domain).path()).unwrap_or_default();
+    let aliases = server_aliases_in(&current, domain);
+    let rendered = render_site_config_with(templates, domain, config, &aliases)?;
+    // The analytics snippet is in the same position: no writer mentions it.
+    if has_analytics_block(&current) {
+        let limited = std::path::Path::new(ANALYTICS_ZONE_CONF).exists();
+        return Ok(with_analytics_block(&rendered, domain, Some(limited)).unwrap_or(rendered));
+    }
+    Ok(rendered)
+}
+
+// ── Site analytics snippet ───────────────────────────────────────────────
+
+const ANALYTICS_BEGIN: &str = "    # Site analytics";
+const ANALYTICS_END: &str = "    # End site analytics";
+
+/// `http`-level, because a zone cannot be declared in a server block and one per
+/// site would cost each of them shared memory.
+const ANALYTICS_ZONE_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-analytics.conf";
+const ANALYTICS_ZONE_CONTENT: &str = "\
+# Managed by DockPanel — rate limit for the site analytics snippet
+limit_req_zone $binary_remote_addr zone=dockpanel_events:5m rate=5r/s;
+";
+
+/// What a page loads from `/_dockpanel/insights.js`. It is served from a
+/// single-quoted nginx string, so it must hold no `'`, `$` or backslash.
+/// No cookie, no storage: it reports the path and the referring host. The answer
+/// is read: an unread one leaves the request pending for as long as the page lives.
+const ANALYTICS_SCRIPT: &str = r#"(function(){var w=window,d=document,l=location,last=null;if(w.__dpInsights||navigator.webdriver)return;w.__dpInsights=1;function send(){var p=l.pathname;if(p===last)return;var r=last===null?(d.referrer.split("/")[2]||""):l.host;last=p;var u="/_dockpanel/e?p="+encodeURIComponent(p)+"&r="+encodeURIComponent(r)+"&t="+Date.now();if(w.fetch)fetch(u,{keepalive:true,cache:"no-store"}).then(function(r){return r.blob()}).catch(function(){});else new Image().src=u}["pushState","replaceState"].forEach(function(n){var f=history[n];history[n]=function(){var x=f.apply(this,arguments);send();return x}});w.addEventListener("popstate",send);send()})();"#;
+
+pub fn has_analytics_block(body: &str) -> bool {
+    body.lines().any(|l| l.trim_end() == ANALYTICS_BEGIN)
+}
+
+/// `body` with the snippet's two locations replaced, added or (`None`) removed.
+/// `Some(limited)` says whether the rate-limit zone exists to refer to. `None`
+/// is returned when the body has no access log line to anchor on.
+///
+/// The event location answers with `empty_gif` and not `return 204`: `return`
+/// runs before `limit_req` is evaluated and would leave it unlimited.
+pub fn with_analytics_block(body: &str, domain: &str, script: Option<bool>) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        match line.trim_end() {
+            ANALYTICS_BEGIN => inside = true,
+            ANALYTICS_END => inside = false,
+            _ if !inside => kept.push(line),
+            _ => {}
+        }
+    }
+    let access = format!("access_log /var/log/nginx/{domain}.access.log;");
+    let anchor = kept.iter().rposition(|l| l.trim() == access)?;
+    let mut out: Vec<String> = kept[..=anchor].iter().map(|l| l.to_string()).collect();
+    if let Some(limited) = script {
+        let limit = if limited {
+            "        limit_req zone=dockpanel_events burst=20 nodelay;\n"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{ANALYTICS_BEGIN}\n    \
+             location = /_dockpanel/insights.js {{\n        \
+             access_log off;\n        \
+             default_type application/javascript;\n        \
+             add_header Cache-Control \"public, max-age=3600\";\n        \
+             add_header X-Content-Type-Options \"nosniff\" always;\n        \
+             return 200 '{ANALYTICS_SCRIPT}';\n    \
+             }}\n    \
+             location = /_dockpanel/e {{\n        \
+             access_log /var/log/nginx/{domain}.events.log combined;\n\
+             {limit}        \
+             add_header Cache-Control \"no-store\";\n        \
+             empty_gif;\n    \
+             }}\n\
+             {ANALYTICS_END}"
+        ));
+    }
+    out.extend(kept[anchor + 1..].iter().map(|l| l.to_string()));
+    let mut text = out.join("\n");
+    if body.ends_with('\n') {
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// Turn the snippet's locations on or off in a site's vhost: patch in place,
+/// `nginx -t`, reload, and put the previous file back when the test fails.
+/// A disabled site gets its parked body patched and nginx left alone.
+pub async fn set_analytics_script(domain: &str, enabled: bool) -> Result<(), String> {
+    let _guard = crate::site_lock::lock_site(domain).await;
+    let limited = enabled && ensure_analytics_zone().await;
+    let target = vhost_target(domain);
+    let config_path = target.path().to_string();
+    let previous = std::fs::read_to_string(&config_path)
+        .map_err(|_| format!("No nginx configuration for {domain} yet"))?;
+    let patched = with_analytics_block(&previous, domain, enabled.then_some(limited))
+        .ok_or_else(|| format!("The nginx configuration for {domain} cannot be patched"))?;
+    if patched == previous {
+        return Ok(());
+    }
+    let tmp = format!("{config_path}.tmp");
+    std::fs::write(&tmp, &patched)
+        .and_then(|_| std::fs::rename(&tmp, &config_path))
+        .map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            format!("Failed to write nginx config: {e}")
+        })?;
+    if !target.is_live() {
+        return Ok(());
+    }
+    let refusal = match test_config().await {
+        Ok(out) if out.success => {
+            return reload().await.map_err(|e| format!("nginx reload failed: {e}"));
+        }
+        Ok(out) => out.stderr.trim().to_string(),
+        Err(e) => e.to_string(),
+    };
+    let restored = restore_or_remove(&config_path, Some(&previous));
+    Err(format!("nginx rejected the change: {refusal}{}", restore_note(restored)))
+}
+
+/// Whether the rate-limit zone is in place, writing it when it is not. The file
+/// is tested on its own first, so a problem with it cannot be taken for one
+/// with the site.
+async fn ensure_analytics_zone() -> bool {
+    let previous = std::fs::read_to_string(ANALYTICS_ZONE_CONF).ok();
+    if previous.as_deref() == Some(ANALYTICS_ZONE_CONTENT) {
+        return true;
+    }
+    if let Err(e) = std::fs::write(ANALYTICS_ZONE_CONF, ANALYTICS_ZONE_CONTENT) {
+        tracing::warn!("Could not write {ANALYTICS_ZONE_CONF}: {e}");
+        return false;
+    }
+    if matches!(test_config().await, Ok(out) if out.success) {
+        return true;
+    }
+    restore_or_remove(ANALYTICS_ZONE_CONF, previous.as_deref());
+    tracing::warn!("nginx -t failed with {ANALYTICS_ZONE_CONF} in place — reverted");
+    false
 }
 
 /// [`render_site_config`] with the extra `server_name`s given, not read from disk.
@@ -2505,6 +2674,29 @@ mod tests {
     }
 
     #[test]
+    fn every_template_sends_the_challenge_as_a_page_and_old_vhosts_follow() {
+        let templates = init_templates();
+        for (runtime, ssl) in [("static", false), ("static", true), ("proxy", false)] {
+            let config: SiteConfig = serde_json::from_value(serde_json::json!({
+                "runtime": runtime, "ssl": ssl, "proxy_port": 3000,
+                "bot_protection": "challenge"
+            }))
+            .unwrap();
+            let body = render_site_config_with(&templates, "a.example", &config, &[]).unwrap();
+            assert!(body.contains(CHALLENGE_PAGE), "{runtime} ssl={ssl}: {body}");
+            assert!(!body.contains(OLD_CHALLENGE), "{runtime} ssl={ssl}");
+            assert!(patch_challenge_page(&body, "a.example").is_none());
+
+            // The retrofit gives an old vhost exactly what a fresh render has.
+            let old = body.replace(CHALLENGE_PAGE, OLD_CHALLENGE);
+            assert_eq!(patch_challenge_page(&old, "a.example").unwrap(), body);
+            let with_200 = body.replace("return 202 '", "return 200 '");
+            assert_ne!(with_200, body);
+            assert_eq!(patch_challenge_page(&with_200, "a.example").unwrap(), body);
+        }
+    }
+
+    #[test]
     fn an_account_pool_socket_is_handed_to_nginx() {
         let broken = "[a]\nuser = sftp30000\ngroup = sftpg30000\nlisten = /run/php/a.sock\nlisten.owner = sftp30000\nlisten.group = sftpg30000\nlisten.mode = 0660\n";
         let repaired = pool_with_nginx_socket(broken, "www-data", "www-data").unwrap();
@@ -2526,5 +2718,52 @@ mod tests {
         // A pool that runs as the shared user is not an account pool.
         let shared = "[www]\nuser = apache\nlisten.owner = apache\nlisten.group = apache\n";
         assert!(pool_with_nginx_socket(shared, "nginx", "nginx").is_none());
+    }
+}
+
+#[cfg(test)]
+mod analytics_block_tests {
+    use super::*;
+
+    const VHOST: &str = "server {\n    gzip on;\n\n    access_log /var/log/nginx/a.example.com.access.log;\n    error_log /var/log/nginx/a.example.com.error.log;\n}\n";
+
+    #[test]
+    fn the_script_survives_an_nginx_single_quoted_string() {
+        assert!(!ANALYTICS_SCRIPT.contains(['\'', '$', '\\', '\n']));
+        assert!(ANALYTICS_SCRIPT.contains("return r.blob()"), "the beacon's answer must be read");
+    }
+
+    #[test]
+    fn adding_twice_is_adding_once_and_removing_restores_the_file() {
+        let on = with_analytics_block(VHOST, "a.example.com", Some(true)).unwrap();
+        assert!(has_analytics_block(&on));
+        assert!(on.contains("access_log /var/log/nginx/a.example.com.events.log combined;"));
+        assert!(on.contains("limit_req zone=dockpanel_events"));
+        assert_eq!(with_analytics_block(&on, "a.example.com", Some(true)).unwrap(), on);
+        assert_eq!(with_analytics_block(&on, "a.example.com", None).unwrap(), VHOST);
+        let unlimited = with_analytics_block(VHOST, "a.example.com", Some(false)).unwrap();
+        assert!(!unlimited.contains("limit_req"));
+        assert!(with_analytics_block("server {}", "a.example.com", Some(true)).is_none());
+    }
+
+    #[test]
+    fn a_change_of_custom_directives_keeps_the_block() {
+        let on = with_analytics_block(VHOST, "a.example.com", Some(true)).unwrap();
+        let extras = VhostExtras { custom_nginx: Some("    sendfile on;".into()), ..Default::default() };
+        let patched = patch_vhost_extras(&on, "a.example.com", &extras).unwrap();
+        assert!(has_analytics_block(&patched) && patched.contains("sendfile on;"));
+    }
+
+    #[test]
+    fn every_template_can_carry_the_block() {
+        let t = init_templates();
+        for runtime in ["static", "php", "proxy"] {
+            for ssl in [false, true] {
+                let cfg: SiteConfig = serde_json::from_value(serde_json::json!({ "runtime": runtime, "ssl": ssl })).unwrap();
+                let body = render_site_config_with(&t, "a.example.com", &cfg, &[]).unwrap();
+                let on = with_analytics_block(&body, "a.example.com", Some(true)).unwrap();
+                assert_eq!(on.matches("location = /_dockpanel/e ").count(), 1, "{runtime} ssl={ssl}");
+            }
+        }
     }
 }

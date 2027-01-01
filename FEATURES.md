@@ -1,6 +1,6 @@
 # DockPanel Feature Manifest
 
-> **Version**: v2.273.5 | **Total**: 60+ major features, ~285 capabilities
+> **Version**: v2.275.0 | **Total**: 60+ major features, ~285 capabilities
 >
 > This file is the single source of truth for what DockPanel offers.
 > Update it whenever features are added, changed, or removed.
@@ -16,6 +16,7 @@
 | Feature | Description | Backend | Agent | Frontend | DB Tables |
 |---------|-------------|---------|-------|----------|-----------|
 | **Sites** | Static, PHP (8.1–8.5), Node.js, Python sites with nginx. Domain rename, auto-firewall for proxy ports, Laravel auto-migrations | `routes/sites.rs`, `ssl.rs`, `files.rs`, `deploy.rs` | `nginx.rs`, `php.rs`, `ssl.rs`, `files.rs`, `cms.rs` | `Sites.tsx`, `SiteDetail.tsx`, `Files.tsx` | `sites` |
+| **Site Analytics** | Visitors, page views, requests, referrers, countries, browsers and status codes per site, from server logs or an optional cookieless script | `routes/site_analytics.rs`, `services/analytics_collector.rs` | `nginx.rs`, `services/analytics.rs`, `geoip.rs` | `SiteDetail.tsx` (`SiteAnalytics.tsx`) | `site_pageviews`, `site_pageviews_daily`, `site_requests_hourly`, `site_analytics_offsets`, `analytics_salts` |
 | **Databases** | MariaDB/PostgreSQL via Docker, SQL browser, schema viewer, password reset | `routes/databases.rs` | `database.rs` | `Databases.tsx` | `databases` |
 | **Backups** | Scheduled backups, S3/SFTP/B2/GCS remote storage, one-click restore | `routes/backups.rs`, `backup_schedules.rs`, `backup_destinations.rs` | `backups.rs`, `remote_backup.rs` | `Backups.tsx` | `backups`, `backup_schedules`, `backup_destinations` |
 | **Backup Orchestrator** | DB/volume/site backups, AES-256 encryption, restore verification, policies, health dashboard, auto-verifier, **fleet-wide unified view across all servers with server+kind filters**, **end-to-end restore drills (site/db/volume), Restore Confidence SLA card, chain-of-trust JSON+PDF report across site/db/volume backups with per-arch sha256-pinned typst (v2.8.2)** | `routes/backup_orchestrator.rs` | `database_backup.rs`, `volume_backup.rs`, `encryption.rs`, `backup_verify.rs`, `backup_drills.rs`, `chain_report.rs` | `BackupOrchestrator.tsx` | `backup_policies`, `database_backups`, `volume_backups`, `backup_verifications`, `backup_drills` |
@@ -25,7 +26,7 @@
 | **Public Status Page** | Customizable status page with component groups, incident history, subscriber notifications, overall status | `routes/incidents.rs` | — | `PublicStatusPage.tsx` | `status_page_config`, `status_page_components`, `status_page_subscribers` |
 | **Cron Jobs** | Cron scheduling with manual execution and history | `routes/crons.rs` | `crons.rs` | `Crons.tsx` | (via agent crontab) |
 | **Docker Apps** | 144 templates across 14 categories, Compose stacks, container lifecycle, registry, image tag change, live resource limits, GPU passthrough | `routes/docker_apps.rs`, `stacks.rs` | `docker_apps.rs` | `Apps.tsx` | `docker_stacks` |
-| **Git Deploy** | Push-to-deploy, blue-green (auto-refused whenever persistent volumes are declared), Nixpacks (30+ langs), preview envs (never inherit volumes, GitHub commit status posted at every outcome — pending/success/failure), one-time scheduled deploys, two-person deploy approval, HTTPS via Let's Encrypt or a registered certificate, persistent volumes (container-path only, host side managed, existing writable-layer data migrated on the deploy that adds one), **AI-assisted failure diagnosis (BYO API key: Anthropic/OpenAI/Gemini/Grok, default off, manual per-failure trigger, output redacted for secrets before it leaves the box)** | `routes/git_deploys.rs`, `services/ai_diagnosis.rs` | `git_build.rs` | `GitDeploys.tsx` | `git_deploys`, `git_deploy_history`, `git_previews`, `deploy_approvals` |
+| **Git Deploy** | Push-to-deploy, blue-green (auto-refused whenever persistent volumes are declared), Nixpacks (30+ langs), preview envs (never inherit volumes, GitHub commit status posted at every outcome — pending/success/failure), one-time scheduled deploys, two-person deploy approval, deploy from GitHub Actions via OIDC (trust policy per deployment: repository, ref, environment, audience; no stored secret; companion action in `integrations/github-action`), HTTPS via Let's Encrypt or a registered certificate, persistent volumes (container-path only, host side managed, existing writable-layer data migrated on the deploy that adds one), **AI-assisted failure diagnosis (BYO API key: Anthropic/OpenAI/Gemini/Grok, default off, manual per-failure trigger, output redacted for secrets before it leaves the box)** | `routes/git_deploys.rs`, `routes/oidc_deploy.rs`, `services/ai_diagnosis.rs` | `git_build.rs` | `GitDeploys.tsx`, `GithubOidcTrust.tsx` | `git_deploys`, `git_deploy_history`, `git_previews`, `deploy_approvals`, `git_deploy_oidc_trusts` |
 | **WordPress Toolkit** | Multi-site dashboard, vuln scanning (14 known), hardening (7 checks), bulk updates, scheduled background rescans with critical/high alerting (direct peer of Image Vulnerability Scanning below). Defaults off. | `routes/wordpress.rs`, `services/wp_vuln_scanner.rs` | `wordpress.rs`, `wp_vulnerability.rs` | `WordPressToolkit.tsx`, `WordPress.tsx`, `Settings.tsx` (WpVulnScanSettings) | `wp_vuln_scans`, `wp_hardening` |
 | **Migration Wizard** | Import from cPanel/HestiaCP — sites and databases. Mail accounts are listed (cPanel only), not migrated. Plesk (beta). Backup archive can be fetched by URL (SSRF-guarded, size-capped) instead of requiring an SFTP upload first | `routes/migration.rs` | `migration.rs` | `Migration.tsx` | `migrations` |
 | **Staging** | Clone site to staging, sync to/from production | `routes/staging.rs` | `staging.rs` | (in SiteDetail) | `sites.parent_site_id` |
@@ -99,7 +100,7 @@
 | **OAuth/SSO** | Google, GitHub, GitLab OAuth 2.0 with auto-create | `routes/oauth.rs` | (in Login) |
 | **Branding** | Public `/api/branding` with panel name, logo, colors, OAuth providers | `routes/settings.rs` | `BrandingContext.tsx` |
 
-## Background Services (18 supervised)
+## Background Services (19 supervised)
 
 | Service | Interval | Purpose |
 |---------|----------|---------|
@@ -121,6 +122,7 @@
 | `telemetry_collector` | daily | Collect anonymous usage telemetry (opt-in, off by default) |
 | `cleanup` | 3600s | Expire provision logs and their deploy-owner rows |
 | `traffic_accounting_scheduler` | 300s | Accumulate per-site monthly bandwidth from access logs, enforce `bandwidth_quota_mb` |
+| `analytics_collector` | 300s | Collect page views and request totals from the logs of each site with analytics on, delete page views after 90 days |
 
 ## CLI Commands
 
@@ -233,21 +235,21 @@ honest:
 
 | Metric | Value | Source | Verified |
 |--------|-------|--------|----------|
-| API binary | 26 MB | release | v2.266.0 |
-| Agent binary | 20 MB | release | v2.257.0 |
-| CLI binary | 3.9 MB | release | v2.222.0 |
-| MCP binary | 6.6 MB | release | v2.266.0 |
-| Panel binaries, all four | 57 MB | release | v2.240.0 |
+| API binary | 27 MB | release | v2.275.0 |
+| Agent binary | 21 MB | release | v2.275.0 |
+| CLI binary | 3.9 MB | release | v2.275.0 |
+| MCP binary | 6.4 MB | release | v2.275.0 |
+| Panel binaries, all four | 58 MB | release | v2.275.0 |
 | API RAM (RSS) | ~20 MB | measured | 2026-11-25 |
 | Agent RAM (RSS) | ~29 MB | measured | 2026-11-25 |
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 144 | derived | every commit |
-| HTTP routes | 855 (552 backend + 303 agent) | derived | every commit |
-| Regression-pin assertions | 5517 (210 suites) | derived | every commit |
+| HTTP routes | 862 (557 backend + 305 agent) | derived | every commit |
+| Regression-pin assertions | 5569 (212 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 151 | derived | every commit |
-| Supervised background services | 18 | derived | every commit |
+| DB migrations | 153 | derived | every commit |
+| Supervised background services | 19 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of
 three, and one — the panel's own memory footprint, the headline claim of the

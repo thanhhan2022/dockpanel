@@ -22,6 +22,7 @@ pub mod extensions;
 pub mod files;
 pub mod incidents;
 pub mod git_deploys;
+pub mod oidc_deploy;
 pub mod logs;
 pub mod mail;
 pub mod metrics;
@@ -38,6 +39,7 @@ pub mod stacks;
 pub mod staging;
 pub mod sites;
 pub mod site_isolation;
+pub mod site_analytics;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1286,6 +1288,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/git-deploys/{id}/schedule", post(git_deploys::schedule_deploy).delete(git_deploys::cancel_scheduled_deploy))
         .route("/api/git-deploys/deploy/{deploy_id}/log", get(git_deploys::deploy_log))
         .route("/api/webhooks/git/{id}/{secret}", post(git_deploys::webhook))
+        // GitHub Actions OIDC: the trust policy (admin) and the token-authenticated deploy routes
+        .route("/api/git-deploys/{id}/oidc", get(oidc_deploy::get_trust).put(oidc_deploy::put_trust).delete(oidc_deploy::delete_trust))
+        .route("/api/oidc/github/git-deploys/{id}/deploy", post(oidc_deploy::trigger))
+        .route("/api/oidc/github/git-deploys/{id}/deploys/{deploy_id}", get(oidc_deploy::status))
         // Deploy Approvals
         .route("/api/deploy-approvals", get(git_deploys::list_approvals))
         .route("/api/deploy-approvals/{id}/approve", post(git_deploys::approve_deploy))
@@ -1494,6 +1500,8 @@ pub fn router() -> Router<AppState> {
         // Access Logs, Traffic Stats, PHP Errors, Health Check
         .route("/api/sites/{id}/access-logs", get(sites::access_logs))
         .route("/api/sites/{id}/stats", get(sites::site_stats))
+        .route("/api/sites/{id}/analytics", get(site_analytics::get_analytics).put(site_analytics::set_enabled))
+        .route("/api/sites/{id}/analytics/script", put(site_analytics::set_script))
         .route("/api/sites/{id}/php-errors", get(sites::php_errors))
         .route("/api/sites/{id}/health", get(sites::health_check))
         .route("/api/sites/{id}/health-summary", get(sites::health_summary))

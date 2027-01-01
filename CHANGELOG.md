@@ -6,6 +6,97 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a scheduled backup of a large site was recorded as failed after 60 s
+
+A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do. The snapshot Git Deploy takes before a deploy had the same 60 s limit.
+
+Archives left this way are still in `/var/backups/dockpanel/<domain>/`: compare that folder with the backups the site lists.
+
+### Fixed — a schedule that fell due while another backup was running was skipped
+
+The site backup schedules and the backup policies matched only the current minute, and run one backup after another. A schedule falling due in the meantime did not run, with nothing in the log. Each now runs when the backup ahead of it finishes; a schedule that fell due more than once meanwhile runs once.
+
+## [2.275.0] - 2027-01-01
+
+### Added — analytics for every site
+
+- A site now has an **Analytics** tab: visitors, page views and requests over 24 hours, 7, 30 or 90 days, compared with the period before, with its pages, referrers, countries, browsers, operating systems, devices and status codes. Click a row to filter by it. The numbers come from the site's nginx access log, and known bots are left out. API: `GET /api/sites/{id}/analytics`.
+- It is **off by default**. An administrator turns it on for a site in that tab, or with `PUT /api/sites/{id}/analytics`. While a site is off its log is not read and nothing is stored for it, and turning it off deletes what was collected.
+- An optional tracking script, served from the site's own domain and without cookies, also counts page changes inside single-page apps and pages served from a cache. Turn it on in the tab, or with `PUT /api/sites/{id}/analytics/script`.
+- Visitor addresses are not stored: a visitor is a hash under a key that is deleted within two days. Countries are looked up on the site's own server with the DB-IP Lite database, which a server downloads monthly from `download.db-ip.com` once one of its sites has analytics on.
+- Remote servers need their agent updated before their sites have analytics.
+- The page shown by the **JS Challenge** bot protection is now sent with status 202 instead of 200, so that analytics do not count it as a page view. Existing sites are updated when the agent starts.
+
+### Changed — the site page is divided into tabs
+
+- Overview, Analytics, Domains & SSL, Performance, Security, Logs and Settings replace one long page. Rename, Clone, Transfer and Delete are at the end of **Settings**. The **Traffic Stats** card is replaced by the Analytics tab; `GET /api/sites/{id}/stats` is unchanged.
+
+### Fixed — Update, Version and environment edits took a compose service off its network
+
+A service deployed from a compose file lives on its own Docker network, where the other services reach it by name. **Update**, **Version** and saving the environment of one of its containers recreated it on Docker's default network instead, so it could no longer find its database (or be found), and usually restarted in a loop. This affected containers deployed with `POST /api/apps/compose/deploy`, which appear in the Apps list, and stack containers changed through the API.
+
+- A recreated container now keeps every network it was on, including ones you attached by hand.
+- A container that already lost its network goes back on it at its next Update, Version or environment edit. On servers added as remote agents, update the agent first.
+
+## [2.274.3] - 2027-01-01
+
+### Fixed — JS Challenge made browsers download the site instead of opening it
+
+With Bot Protection set to JS Challenge, the verification page was sent as `application/octet-stream` for any address without a file extension, such as `/` or `/about`, so a browser saved a file and never reached the site. It is now sent as `text/html`.
+
+The same page also answered the certificate authority: on a site without SSL, JS Challenge blocked issuing a certificate. `/.well-known/acme-challenge/` is now left alone.
+
+Existing sites are updated when the agent starts; nothing needs to be saved again. On servers added as remote agents, update the agent too.
+
+### Changed
+
+- Password hashing now uses argon2 0.6. Existing passwords keep working.
+
+## [2.274.2] - 2026-12-31
+
+### Fixed — editing a stack deleted the data in its images' own volumes
+
+Many images declare a `VOLUME` for their data (`postgres`, for one). If your compose file did not mount something at that path, Docker kept the data in an unnamed volume, and editing the stack **deleted that volume** and started the service on an empty one. This also happened on an edit that only changed an environment variable, and when a failed edit restored the previous definition.
+
+- A stack edit now mounts each service's unnamed volumes back into its new container, including after an edit that failed for that service, or one that removed it and a later one that added it back.
+- Update, Version and environment edits of a container keep its unnamed volumes too. Before, the data stayed on disk and the new container got an empty volume. A container that has one now updates by stop and start, not blue-green, so two copies never write to it at once.
+- Deleting the app or the stack still deletes these volumes.
+- Data already lost to a stack edit cannot be recovered. Data left behind by an Update, Version or environment edit is still on the server: `docker volume ls -f dangling=true` lists the candidates.
+- On servers added as remote agents, update the agent too: an older one still deletes the volume.
+- A named volume in your compose file is still the clearer choice: you can find it by name.
+
+### Fixed — an image written without a tag downloaded every tag and failed
+
+`image: alpine`, or an image typed without a tag anywhere the agent pulls it, asked Docker for every tag the repository has. It took a long time, filled the disk, and could end in `Failed to pull image` because of one very old tag. It now pulls `latest`, as `docker pull` and compose do.
+
+## [2.274.1] - 2026-12-31
+
+### Fixed — a site that already has SSL can switch to a wildcard certificate (#191)
+
+The "Wildcard certificate" button was shown only while a site had no SSL, and the API answered `SSL is already enabled`. Since new sites get a certificate on their own, there was in practice no way to reach it. The site page now offers "Switch to a wildcard certificate" (Cloudflare DNS-01).
+
+- If DockPanel has no record of issuing the certificate it would replace (an uploaded one, including one from your own Let's Encrypt client), it says so and asks first.
+- A name deeper than one level (`a.dev.example.com` under `example.com`) is refused before anything is ordered, because `*.example.com` does not cover it. This also applies to sites without SSL.
+- Every site serving the same wildcard file is recorded as such, so none of them later renews it as a single-name certificate and leaves the others uncovered.
+- After the switch the old certificate stays on disk. Renewal and the site page go by the certificate the site serves, so the old file neither blocks the renewal nor sets its date.
+
+### Fixed — a wildcard held only by subdomain sites was not renewed by the security scan
+
+With auto-healing off (the default), the weekly scan renews certificates. It looked for a site named after the expiring certificate, so a wildcard with no site on the zone's own name was reported and never renewed.
+
+## [2.274.0] - 2026-12-31
+
+### Changed — a Git Deploy builds with the repository's own Dockerfile
+
+- When git tracks the file named in a Git Deploy's **Dockerfile** field (default `Dockerfile`, relative to the build context), the deploy now builds with it. Before, Nixpacks ran first and the Dockerfile was ignored whenever Nixpacks recognised the project, although the guide said otherwise. **Check this before the next deploy** if such a repository has a Dockerfile you do not mean for production: point the field at another file, or remove it. On a remote server the new rule applies once its agent is updated. A Dockerfile build receives the build args, not the environment variables, which Nixpacks had also passed to the build.
+- A Dockerfile that DockPanel generated no longer stays in use on later deploys: it is marked and written again each time, so a changed pre-build command takes effect. Files generated by earlier versions carry no mark and are still used as they are.
+- A scheduled deploy now records `auto-detect` rather than `dockerfile` when the Dockerfile was generated.
+
+### Added — deploy a Git Deploy from GitHub Actions with OIDC, no stored secret
+
+- A new **GitHub Actions (OIDC)** panel on a Git Deploy sets a trust policy: the repository (`owner/repo`), the ref (the deployment's branch by default, a full ref, or a prefix such as `refs/tags/v*`), an optional GitHub environment, and the token audience (the panel's `BASE_URL` by default). A workflow with `permissions: id-token: write` can then deploy it with the action in `integrations/github-action`, referenced as `ovexro/dockpanel/integrations/github-action@<release tag>`. The panel shows a ready-made workflow once the policy is saved. API: `GET`/`PUT`/`DELETE /api/git-deploys/{id}/oidc`, `POST /api/oidc/github/git-deploys/{id}/deploy` and `GET /api/oidc/github/git-deploys/{id}/deploys/{deploy_id}`.
+- The token is checked against GitHub's signing keys, issuer and audience. Each token can start one deploy, also across a panel restart, and the repository's numeric ID is pinned on first use so a re-created repository with the same name is refused. The job sees which step ran and how it ended, not its output, which can contain credentials; a failed post-deploy hook fails the job. Deployments that require another admin's approval are refused, as are deploys while a monitor on the deployment's domain has an open critical or major incident. The deploy builds the head of the configured branch. History records it as `github-oidc`, and the activity log records it as `git_deploy.oidc_deploy`, with the run's repository, ref, commit, actor and workflow.
+
 ## [2.273.5]
 
 ### Fixed — server metrics without samples answered 500

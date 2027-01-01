@@ -133,7 +133,7 @@ eq "A2 the global unique constraint is dropped" \
    "$(occ "$F_MIG" 'ALTERTABLEsitesDROPCONSTRAINTIFEXISTSsites_domain_key')" "1"
 
 eq "A3 the auto-fix site lookup carries a server term" \
-   "$(occ "$F_SCAN" 'FROMsitessWHEREs.domain=$1ANDs.server_id=$2ANDs.ssl_enabled=TRUE')" "1"
+   "$(occ "$F_SCAN" 'FROMsitessWHEREs.server_id=$2ANDs.ssl_enabled=TRUEAND((s.domain=$1')" "1"
 # FIVE since GAP 209 (was two since v2.161.0): the site lookup, the
 # Compose-stack lookup, its cooldown, and now the Docker-app lookup and ITS
 # cooldown — the same loop falls through to both fallbacks in turn. All resolve
@@ -486,7 +486,7 @@ eq "F5 the shared manual renewal asks about the name about to be overwritten" \
 eq "F5b and that name is the DNS-01 order's own subject, not always the site" \
    "$(occ "$F_SSL" 'RenewalPlan::Dns01{subject,..}=>subject.as_str(),')" "1"
 eq "F6 the scanner's auto-fix asks (the loop that needs no opt-in)" \
-   "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(agent,domain).await')" "1"
+   "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(agent,cert_name).await')" "1"
 # TWO since GAP 209: the Compose-stack fallback and the Docker-app fallback call
 # this literally the same way (`&member.agent, domain` — neither function has a
 # local `agent` binding the way the site arm above does), so this count is now
@@ -495,7 +495,7 @@ eq "F6 the scanner's auto-fix asks (the loop that needs no opt-in)" \
 eq "F6b and its Compose-stack and Docker-app siblings ask too — the same loop, the same disk" \
    "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(&member.agent,domain).await')" "2"
 eq "F7 the auto-healer asks" \
-   "$(occ "$F_HEAL" 'crate::helpers::foreign_cert_issuer(&agent,domain).await')" "1"
+   "$(occ "$F_HEAL" 'crate::helpers::foreign_cert_issuer(&agent,cert_name).await')" "1"
 eq "F7b the mail host door asks" \
    "$(occ "$F_MAIL" 'crate::helpers::foreign_cert_issuer(agent,domain).await')" "1"
 # …and each one STOPS. A guard that computes a verdict and proceeds anyway is the
@@ -560,11 +560,12 @@ eq "F16 and the marker becomes a 4xx, not an internal fault" \
 # the arm below already pinned FOUR. Whoever moves that number moves this sentence.
 # Five since v2.145.0 — a DNS-01 renewal that cannot reach its Cloudflare zone
 # answers 422 rather than silently re-ordering the certificate over HTTP-01.
+# Six since #191 — a wildcard over a certificate the panel has no record of issuing.
 # ⚠ `carry-sweep` B5b pins this SAME literal in this SAME file. Both move together.
 eq "F10 the manual door refuses with a 4xx naming the issuer" \
    "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,&format!("Thecertificateon{}wasnotissuedbyDockPanel(issuer:{})')" "1"
-eq "F10b and this file holds exactly the five refusals that earn one" \
-   "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,')" "5"
+eq "F10b and this file holds exactly the six refusals that earn one" \
+   "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,')" "6"
 # The operator has to LEARN about a declined renewal, or a protected certificate
 # and a forgotten one look identical from the panel. Counts the CALL, so deleting
 # the alert while keeping the `continue` — a silent skip, which is what a

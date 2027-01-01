@@ -5,7 +5,8 @@ use bollard::container::{
     RenameContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::{ContainerConfig, ImageConfig};
+use bollard::models::{ContainerConfig, ContainerCreateResponse, EndpointSettings, ImageConfig};
+use bollard::network::ConnectNetworkOptions;
 use bollard::Docker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -760,12 +761,9 @@ fn catalogue_sidecar_for(labels: Option<&HashMap<String, String>>) -> Option<&'s
 }
 
 /// Attach `env_list`/the returned `NetworkingConfig` to `app_name`'s sidecar
-/// network, if the template this container was deployed from has one —
-/// called from EVERY recreate path (`update_app`'s stop/start fallback,
-/// `blue_green_update`, `change_container_image`, `update_env`), so an image
-/// swap or an env edit can never silently strand the app back on the default
-/// bridge, unable to resolve a sidecar it depends on. A no-op (returns
-/// `None`, leaves `env_list` untouched) for every template without one.
+/// network, if the template this container was deployed from has one, even when
+/// the container being replaced is no longer on it. A no-op (returns `None`,
+/// leaves `env_list` untouched) for every template without one.
 fn reattach_sidecar_if_any(
     labels: Option<&HashMap<String, String>>,
     app_name: &str,
@@ -775,6 +773,121 @@ fn reattach_sidecar_if_any(
     env_list.retain(|e| !e.starts_with(&format!("{}=", sidecar.client_env_var)));
     env_list.push(sidecar.client_env_entry());
     Some(app_sidecar::attach_config(app_name))
+}
+
+/// The parts of a container's network attachments that a replacement has to ask
+/// for again. Addresses and endpoint IDs are Docker's to hand out, and it adds
+/// the container's own short ID as an alias on older API versions.
+fn carried_networks(
+    old: &HashMap<String, EndpointSettings>,
+    old_id: &str,
+) -> HashMap<String, EndpointSettings> {
+    let short_id = old_id.get(..12).unwrap_or(old_id);
+    old.iter()
+        // These two are `network_mode`'s to say, and cannot be asked for as endpoints.
+        .filter(|(network, _)| !matches!(network.as_str(), "host" | "none"))
+        .map(|(network, endpoint)| {
+            let aliases = endpoint
+                .aliases
+                .as_ref()
+                .map(|a| a.iter().filter(|a| *a != short_id).cloned().collect());
+            let carried = EndpointSettings {
+                aliases,
+                ipam_config: endpoint.ipam_config.clone(),
+                links: endpoint.links.clone(),
+                driver_opts: endpoint.driver_opts.clone(),
+                ..Default::default()
+            };
+            (network.clone(), carried)
+        })
+        .collect()
+}
+
+/// A compose service is reached by its service key on its stack's network. Put it
+/// back there if it is not, which is where earlier releases left it after a
+/// recreate.
+fn restore_stack_network(
+    networks: &mut HashMap<String, EndpointSettings>,
+    labels: Option<&HashMap<String, String>>,
+) {
+    let Some(service) = labels.and_then(|l| l.get("dockpanel.compose.service")) else {
+        return;
+    };
+    let stack_id = labels.and_then(|l| l.get("dockpanel.stack_id"));
+    let network = super::compose::stack_network_name(stack_id.map(String::as_str));
+    if !networks.contains_key(&network) {
+        networks.remove("bridge");
+        let endpoint = EndpointSettings {
+            aliases: Some(vec![service.clone()]),
+            ..Default::default()
+        };
+        networks.insert(network, endpoint);
+    }
+}
+
+/// The networks the replacement for container `old_id` goes on, the one to create
+/// it on first. Empty means Docker's default, which `network_mode` already covers.
+///
+/// Every recreate path asks this (`update_app`, `blue_green_update`,
+/// `change_container_image`, `update_env`): a container that comes back on the
+/// default bridge cannot resolve anything it talks to by name.
+async fn replacement_networks(
+    docker: &Docker,
+    old: Option<&HashMap<String, EndpointSettings>>,
+    old_id: &str,
+    network_mode: Option<&str>,
+    labels: Option<&HashMap<String, String>>,
+    app_name: &str,
+    env_list: &mut Vec<String>,
+) -> Vec<(String, EndpointSettings)> {
+    let mut networks = old.map(|o| carried_networks(o, old_id)).unwrap_or_default();
+    restore_stack_network(&mut networks, labels);
+    if let Some(sidecar) = reattach_sidecar_if_any(labels, app_name, env_list) {
+        for (network, endpoint) in sidecar.endpoints_config {
+            networks.entry(network).or_insert(endpoint);
+        }
+    }
+
+    // Asked for before the old container is removed would be too late to matter
+    // here: a network deleted since would fail the create and leave no container.
+    let mut present = Vec::new();
+    for (network, endpoint) in networks {
+        match docker.inspect_network::<String>(&network, None).await {
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
+                tracing::warn!("{app_name}: network {network} no longer exists, not rejoining it");
+            }
+            _ => present.push((network, endpoint)),
+        }
+    }
+    if present.iter().all(|(network, _)| network == "bridge") {
+        return Vec::new();
+    }
+    present.sort_by_cached_key(|(network, _)| {
+        (Some(network.as_str()) != network_mode, network == "bridge", network.clone())
+    });
+    present
+}
+
+/// `create_container` on more than one network: the API takes a single one at
+/// create time before version 1.44, so the rest are connected before the start.
+async fn create_on_networks(
+    docker: &Docker,
+    name: &str,
+    mut config: Config<String>,
+    networks: Vec<(String, EndpointSettings)>,
+) -> Result<ContainerCreateResponse, bollard::errors::Error> {
+    let mut networks = networks.into_iter();
+    config.networking_config = networks.next().map(|first| bollard::container::NetworkingConfig {
+        endpoints_config: HashMap::from([first]),
+    });
+    let created = docker
+        .create_container(Some(CreateContainerOptions { name, platform: None }), config)
+        .await?;
+    for (network, endpoint_config) in networks {
+        let options = ConnectNetworkOptions { container: created.id.clone(), endpoint_config };
+        docker.connect_network(&network, options).await?;
+    }
+    Ok(created)
 }
 
 /// Label naming the variables a deploy was asked to set, so that a recreate can tell
@@ -4217,6 +4330,19 @@ fn pull_retry_wait(message: &str, retries_done: u32) -> Option<std::time::Durati
     Some(asked.max(std::time::Duration::from_secs(1 << retries_done)))
 }
 
+/// The reference to ask the daemon for. Its API pulls EVERY tag of one that names
+/// none, so `image: alpine` downloaded the whole repository and then failed on the
+/// first tag too old to be accepted. `docker pull` and compose both mean `latest`.
+fn reference_to_pull(image: &str) -> String {
+    // A colon before the last slash is a registry's port, not a tag.
+    let name = image.rsplit('/').next().unwrap_or(image);
+    if image.contains('@') || name.contains(':') {
+        image.to_string()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
 /// Pull `image`, waiting out a registry that limits the rate. Returns what Docker said
 /// about the attempt that was given up on, or `None` when a pull went through.
 pub(crate) async fn pull_image(
@@ -4224,11 +4350,12 @@ pub(crate) async fn pull_image(
     image: &str,
     credentials: Option<bollard::auth::DockerCredentials>,
 ) -> Option<String> {
+    let reference = reference_to_pull(image);
     let mut retries = 0;
     loop {
         let mut pull = docker.create_image(
             Some(CreateImageOptions {
-                from_image: image,
+                from_image: reference.as_str(),
                 ..Default::default()
             }),
             None,
@@ -5150,6 +5277,61 @@ pub(crate) async fn migrate_unmounted_volumes(
     Ok(migrated)
 }
 
+/// Docker names a volume it creates on its own with 64 hex characters, on every version.
+pub(crate) fn is_unnamed_volume(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The unnamed volumes among a container's mounts: (name, destination, writable).
+pub(crate) fn unnamed_volumes(
+    mounts: Option<&[bollard::models::MountPoint]>,
+) -> Vec<(String, String, bool)> {
+    mounts
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m.typ == Some(bollard::models::MountPointTypeEnum::VOLUME))
+        .filter_map(|m| {
+            let name = m.name.clone().filter(|n| is_unnamed_volume(n))?;
+            Some((name, m.destination.clone()?, m.rw.unwrap_or(true)))
+        })
+        .collect()
+}
+
+/// Bind the old container's unnamed volumes into the replacement's `HostConfig`.
+///
+/// An image's `VOLUME` path that nothing else mounts gets such a volume, and the
+/// `HostConfig` the recreate doors copy does not mention it. So the replacement was
+/// given a new, empty one, and the app came back without its data.
+///
+/// `skip` is the paths the caller is about to migrate onto a bind mount.
+pub(crate) fn carry_unnamed_volumes(
+    mounts: Option<&[bollard::models::MountPoint]>,
+    host_config: &mut bollard::service::HostConfig,
+    skip: &[&str],
+) {
+    let taken = mounted_destinations(host_config);
+    for (name, dest, writable) in unnamed_volumes(mounts) {
+        if skip.contains(&dest.as_str()) || taken.iter().any(|t| t.trim_end_matches('/') == dest) {
+            continue;
+        }
+        let mode = if writable { "" } else { ":ro" };
+        host_config
+            .binds
+            .get_or_insert_default()
+            .push(format!("{name}:{dest}{mode}"));
+    }
+}
+
+/// Delete a volume that was bound by name, which `docker rm -v` therefore leaves.
+/// Docker refuses while another container still uses it, and that refusal stands.
+pub(crate) async fn remove_unnamed_volume(docker: &Docker, name: &str) {
+    use bollard::errors::Error::DockerResponseServerError as Refused;
+    match docker.remove_volume(name, None).await {
+        Ok(()) | Err(Refused { status_code: 404, .. }) => {}
+        Err(e) => tracing::warn!("Volume {name} was not removed: {e}"),
+    }
+}
+
 /// Does this container hold state that a second copy of it would fight over?
 ///
 /// Blue-green starts the replacement while the original is still serving, and only
@@ -5173,8 +5355,8 @@ pub(crate) fn shares_persistent_state(host_config: &bollard::service::HostConfig
     let has_binds = host_config.binds.as_ref().is_some_and(|b| !b.is_empty());
     let has_mounts = host_config.mounts.as_ref().is_some_and(|m| !m.is_empty());
     // `volumes_from` points at another container's mounts, which are shared by
-    // definition. Anonymous volumes are deliberately NOT counted: Docker gives the
-    // replacement its own, so there is nothing for the two to contend over.
+    // definition. An unnamed volume is a bind by the time this is asked, because
+    // `carry_unnamed_volumes` has handed it to the replacement.
     let has_volumes_from = host_config
         .volumes_from
         .as_ref()
@@ -5191,8 +5373,8 @@ async fn blue_green_update(
     name: &str,
     config: &bollard::models::ContainerConfig,
     host_config: &bollard::service::HostConfig,
-    domain: &str,
-    old_port: u16,
+    old_networks: Option<&HashMap<String, EndpointSettings>>,
+    (domain, old_port): (&str, u16),
 ) -> Result<UpdateResult, String> {
     // Held for the full duration — every `swap_nginx_proxy_port` call below
     // (temp-port swap, and every rollback-to-old-port arm) writes the same
@@ -5257,7 +5439,16 @@ async fn blue_green_update(
     let app_name = app_data_name(config.labels.as_ref(), name);
     let mut env_list = config.env.clone().unwrap_or_default();
     add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
-    let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
+    let networks = replacement_networks(
+        docker,
+        old_networks,
+        old_container_id,
+        host_config.network_mode.as_deref(),
+        config.labels.as_ref(),
+        &app_name,
+        &mut env_list,
+    )
+    .await;
 
     let new_config = Config {
         image: config.image.clone(),
@@ -5265,7 +5456,6 @@ async fn blue_green_update(
         exposed_ports: config.exposed_ports.clone(),
         labels: config.labels.clone(),
         host_config: Some(new_host_config),
-        networking_config,
         cmd: config.cmd.clone(),
         entrypoint: config.entrypoint.clone(),
         working_dir: if config.working_dir.as_deref() == Some("") {
@@ -5276,16 +5466,24 @@ async fn blue_green_update(
         ..Default::default()
     };
 
-    let new_container = docker
-        .create_container(
-            Some(CreateContainerOptions {
-                name: new_name.as_str(),
-                platform: None,
-            }),
-            new_config,
-        )
-        .await
-        .map_err(|e| format!("Failed to create blue container: {e}"))?;
+    let new_container = match create_on_networks(docker, &new_name, new_config, networks).await {
+        Ok(created) => created,
+        Err(e) => {
+            // It may exist, short of a network. The old one is still serving.
+            docker
+                .remove_container(
+                    &new_name,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        v: false,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .ok();
+            return Err(format!("Failed to create blue container: {e}"));
+        }
+    };
 
     // Start new container
     if let Err(e) = docker
@@ -5610,6 +5808,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     // container is actually running, which the verdict compares against whatever
     // the tag resolves to locally.
     let running_image = info.image.clone();
+    let old_networks = info.network_settings.and_then(|n| n.networks);
 
     let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
@@ -5627,6 +5826,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     // BEFORE choosing a strategy: migrating needs the container stopped, which only the
     // stop/start path gives us.
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
 
     // Check if this app has a domain (nginx reverse proxy) for blue-green
     let domain = config
@@ -5716,8 +5916,8 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
                 &name,
                 &config,
                 &host_config,
-                domain,
-                old_port,
+                old_networks.as_ref(),
+                (domain, old_port),
             )
             .await
             {
@@ -5769,7 +5969,16 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
 
     let mut env_list = config.env.clone().unwrap_or_default();
     add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
-    let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
+    let networks = replacement_networks(
+        &docker,
+        old_networks.as_ref(),
+        container_id,
+        host_config.network_mode.as_deref(),
+        config.labels.as_ref(),
+        &app_name,
+        &mut env_list,
+    )
+    .await;
 
     let new_config = Config {
         image: config.image,
@@ -5777,7 +5986,6 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
         exposed_ports: config.exposed_ports,
         labels: config.labels,
         host_config: Some(host_config),
-        networking_config,
         cmd: config.cmd,
         entrypoint: config.entrypoint,
         working_dir: if config.working_dir.as_deref() == Some("") {
@@ -5788,14 +5996,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
         ..Default::default()
     };
 
-    let container = docker
-        .create_container(
-            Some(CreateContainerOptions {
-                name: name.as_str(),
-                platform: None,
-            }),
-            new_config,
-        )
+    let container = create_on_networks(&docker, &name, new_config, networks)
         .await
         .map_err(|e| format!("Failed to create updated container: {e}"))?;
 
@@ -5897,6 +6098,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     let old_image = config.image.clone().unwrap_or_default();
     let app_name = app_data_name(config.labels.as_ref(), &name);
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
     // Read the override off the template label rather than carrying the old container's
     // resolved Cmd forward: the resolved one may be the OLD image's default, and pinning
     // that onto a new image is the very thing this path deliberately avoids.
@@ -5965,7 +6167,16 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
 
     let mut env_list = config.env.clone().unwrap_or_default();
     add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
-    let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
+    let networks = replacement_networks(
+        &docker,
+        info.network_settings.as_ref().and_then(|n| n.networks.as_ref()),
+        container_id,
+        host_config.network_mode.as_deref(),
+        config.labels.as_ref(),
+        &app_name,
+        &mut env_list,
+    )
+    .await;
 
     // Recreate with the SAME hardening/networking/limits and everything asked for.
     let new_config = Config {
@@ -5974,19 +6185,11 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         exposed_ports: config.exposed_ports,
         labels: config.labels,
         host_config: Some(host_config),
-        networking_config,
         cmd: catalogue_cmd.or(compose_cmd),
         ..Default::default()
     };
 
-    let container = docker
-        .create_container(
-            Some(CreateContainerOptions {
-                name: name.as_str(),
-                platform: None,
-            }),
-            new_config,
-        )
+    let container = create_on_networks(&docker, &name, new_config, networks)
         .await
         .map_err(|e| format!("Failed to create container with new image: {e}"))?;
 
@@ -6183,6 +6386,7 @@ pub async fn update_env(
     let image = config.image.clone().unwrap_or_default();
     let app_name = app_data_name(config.labels.as_ref(), &name);
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
 
     // Build new env list, carrying over anything the caller sent back masked.
     let (mut env_list, kept) = merge_env_preserving_masked(&new_env, config.env.as_deref().unwrap_or(&[]));
@@ -6242,7 +6446,16 @@ pub async fn update_env(
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
     add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
-    let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
+    let networks = replacement_networks(
+        &docker,
+        info.network_settings.as_ref().and_then(|n| n.networks.as_ref()),
+        container_id,
+        host_config.network_mode.as_deref(),
+        config.labels.as_ref(),
+        &app_name,
+        &mut env_list,
+    )
+    .await;
 
     // Recreate with new env
     let new_config = Config {
@@ -6251,7 +6464,6 @@ pub async fn update_env(
         exposed_ports: config.exposed_ports,
         labels: config.labels,
         host_config: Some(host_config),
-        networking_config,
         cmd: config.cmd,
         entrypoint: config.entrypoint,
         working_dir: if config.working_dir.as_deref() == Some("") {
@@ -6262,14 +6474,7 @@ pub async fn update_env(
         ..Default::default()
     };
 
-    let container = docker
-        .create_container(
-            Some(CreateContainerOptions {
-                name: name.as_str(),
-                platform: None,
-            }),
-            new_config,
-        )
+    let container = create_on_networks(&docker, &name, new_config, networks)
         .await
         .map_err(|e| format!("Failed to create container: {e}"))?;
 
@@ -6291,12 +6496,25 @@ pub async fn update_env(
 
 /// Stop and remove an app container, optionally removing its volumes.
 pub async fn remove_app(container_id: &str) -> Result<(), String> {
+    remove_app_container(container_id, false).await
+}
+
+/// For a container that is about to be redeployed: its unnamed volumes stay.
+pub(crate) async fn remove_app_keeping_volumes(container_id: &str) -> Result<(), String> {
+    remove_app_container(container_id, true).await
+}
+
+async fn remove_app_container(container_id: &str, keep_volumes: bool) -> Result<(), String> {
     let docker =
         Docker::connect_with_local_defaults().map_err(|e| format!("Docker connect failed: {e}"))?;
 
     // Read before removal — there is nothing left to ask afterwards, and this
     // is how the app's sidecar (if any) gets found and torn down alongside it.
     let app_name = current_app_name(&docker, container_id).await;
+    let unnamed = match docker.inspect_container(container_id, None).await {
+        Ok(info) if !keep_volumes => unnamed_volumes(info.mounts.as_deref()),
+        _ => Vec::new(),
+    };
 
     // Stop first (ignore error if already stopped)
     docker
@@ -6304,17 +6522,28 @@ pub async fn remove_app(container_id: &str) -> Result<(), String> {
         .await
         .ok();
 
+    let disposition = if keep_volumes {
+        RemoveContainerOptions {
+            v: false,
+            force: true,
+            ..Default::default()
+        }
+    } else {
+        RemoveContainerOptions {
+            v: true,
+            force: true,
+            ..Default::default()
+        }
+    };
     docker
-        .remove_container(
-            container_id,
-            Some(RemoveContainerOptions {
-                v: true,
-                force: true,
-                ..Default::default()
-            }),
-        )
+        .remove_container(container_id, Some(disposition))
         .await
         .map_err(|e| format!("Failed to remove container: {e}"))?;
+
+    // One an earlier recreate carried over is bound by name, so `v` passes it by.
+    for (volume, _, _) in unnamed {
+        remove_unnamed_volume(&docker, &volume).await;
+    }
 
     if let Some(name) = app_name {
         app_sidecar::teardown(&name).await;
@@ -6327,6 +6556,20 @@ pub async fn remove_app(container_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reference_without_a_tag_pulls_latest_only() {
+        for (written, asked) in [
+            ("alpine", "alpine:latest"),
+            ("library/redis", "library/redis:latest"),
+            ("registry.example:5000/app", "registry.example:5000/app:latest"),
+            ("registry.example:5000/app:v1", "registry.example:5000/app:v1"),
+            ("postgres:17-alpine", "postgres:17-alpine"),
+            ("nginx@sha256:abc", "nginx@sha256:abc"),
+        ] {
+            assert_eq!(reference_to_pull(written), asked);
+        }
+    }
 
     /// A withdrawn template is gone from the deploy form and nowhere else: an app already
     /// running from it must still get its command and keep its data when it is recreated.
@@ -7115,6 +7358,130 @@ mod tests {
         assert!(env.contains(&"POSTGRES_PASSWORD=x".to_string()), "{env:?}");
         assert!(env.contains(&"EXTRA=1".to_string()), "{env:?}");
         assert_eq!(info.state.and_then(|s| s.running), Some(true));
+    }
+
+    /// A compose service must keep its stack network, and the alias its siblings
+    /// call it by, through every recreate. Run with:
+    ///   cargo test -p dockpanel-agent recreate_keeps_the_networks -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "creates real containers from busybox:1.36 and busybox:1.37.0"]
+    async fn recreate_keeps_the_networks() {
+        use super::super::compose;
+        use bollard::network::{ConnectNetworkOptions, CreateNetworkOptions, DisconnectNetworkOptions};
+
+        let docker = Docker::connect_with_unix_defaults().expect("docker");
+        let stack = "dockpaneltestnet";
+        let extra = "dockpanel-test-extra-net";
+        let yaml = "services:\n  api:\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"trap 'exit 0' TERM; sleep 600 & wait\"]\n";
+        let services = compose::parse_compose(yaml, Some(stack)).expect("parse");
+        let deployed = compose::deploy_compose(&services, Some(stack), &[]).await;
+        let network = deployed.network.clone();
+        let mut id = deployed.services[0].container_id.clone();
+
+        async fn aliases(docker: &Docker, id: &str) -> HashMap<String, Vec<String>> {
+            let info = docker.inspect_container(id, None).await.expect("inspect");
+            info.network_settings
+                .and_then(|n| n.networks)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, e)| (name, e.aliases.unwrap_or_default()))
+                .collect()
+        }
+
+        let mut seen = vec![("deploy", aliases(&docker, &id).await)];
+
+        // A network the operator attached by hand is part of the container too.
+        docker
+            .create_network(CreateNetworkOptions { name: extra, driver: "bridge", ..Default::default() })
+            .await
+            .expect("extra network");
+        docker
+            .connect_network(extra, ConnectNetworkOptions { container: id.clone(), ..Default::default() })
+            .await
+            .expect("connect");
+
+        id = update_env(&id, labels(&[("EXTRA", "1")])).await.expect("edit env");
+        seen.push(("env edit", aliases(&docker, &id).await));
+        // The rest on a stopped container, which keeps its attachments all the same.
+        docker.stop_container(&id, Some(StopContainerOptions { t: 10 })).await.expect("stop");
+        id = change_container_image(&id, "busybox:1.37.0").await.expect("change");
+        seen.push(("version", aliases(&docker, &id).await));
+        id = update_app(&id).await.expect("update").container_id;
+        seen.push(("update", aliases(&docker, &id).await));
+
+        // What an earlier release left behind: moved to the default bridge.
+        for n in [network.as_str(), extra] {
+            docker
+                .disconnect_network(n, DisconnectNetworkOptions { container: id.clone(), force: true })
+                .await
+                .ok();
+        }
+        // `ok`: a recreate that lost the networks has already put it there.
+        docker
+            .connect_network("bridge", ConnectNetworkOptions { container: id.clone(), ..Default::default() })
+            .await
+            .ok();
+        id = update_env(&id, labels(&[("EXTRA", "2")])).await.expect("repair");
+        let repaired = aliases(&docker, &id).await;
+
+        docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove");
+        docker.remove_network(extra).await.expect("remove extra");
+        compose::remove_stack_network(Some(stack)).await;
+
+        for (step, nets) in &seen {
+            println!("{step}: {nets:?}");
+        }
+        println!("repair: {repaired:?}");
+        for (step, nets) in &seen {
+            assert!(nets.get(&network).is_some_and(|a| a.contains(&"api".to_string())), "{step}: {nets:?}");
+        }
+        for (step, nets) in &seen[1..] {
+            assert!(nets.contains_key(extra), "{step}: {nets:?}");
+        }
+        assert!(repaired.get(&network).is_some_and(|a| a.contains(&"api".to_string())), "repair: {repaired:?}");
+    }
+
+    #[test]
+    fn carried_networks_keeps_what_was_asked_for() {
+        let old_id = "0123456789abcdef";
+        let stack = EndpointSettings {
+            aliases: Some(strings(&["api", "0123456789ab"])),
+            ip_address: Some("172.20.0.2".to_string()),
+            network_id: Some("abc".to_string()),
+            ..Default::default()
+        };
+        let old = HashMap::from([
+            ("dockpanel-stack-default".to_string(), stack),
+            ("none".to_string(), EndpointSettings::default()),
+        ]);
+        let carried = carried_networks(&old, old_id);
+        let expected = EndpointSettings { aliases: Some(strings(&["api"])), ..Default::default() };
+        assert_eq!(carried, HashMap::from([("dockpanel-stack-default".to_string(), expected)]));
+    }
+
+    #[test]
+    fn a_stranded_compose_service_goes_back_on_its_stack_network() {
+        let compose = labels(&[("dockpanel.compose.service", "api"), ("dockpanel.stack_id", "abc")]);
+        let network = super::super::compose::stack_network_name(Some("abc"));
+        let mut networks = HashMap::from([("bridge".to_string(), EndpointSettings::default())]);
+        restore_stack_network(&mut networks, Some(&compose));
+        assert_eq!(networks.keys().collect::<Vec<_>>(), [&network]);
+        assert_eq!(networks[&network].aliases, Some(strings(&["api"])));
+
+        // Not a compose service: left where it is.
+        let mut networks = HashMap::from([("bridge".to_string(), EndpointSettings::default())]);
+        restore_stack_network(&mut networks, Some(&labels(&[("dockpanel.managed", "true")])));
+        assert_eq!(networks.keys().collect::<Vec<_>>(), ["bridge"]);
     }
 
     /// Hits the local Docker daemon and the two images the fix was proven on, so
@@ -8250,9 +8617,9 @@ mod tests {
     /// An image may declare a path persistent on its own account. Docker honours that by
     /// creating an anonymous volume for any such path the container does not otherwise
     /// mount — and every recreate door builds the replacement from the original's
-    /// `HostConfig`, which carries binds and knows nothing about anonymous volumes. So the
-    /// replacement gets a brand-new empty one and the old one is orphaned: the app comes
-    /// back at first-run state with its data still on the disk and nothing pointing at it.
+    /// `HostConfig`, which carries binds and knows nothing about anonymous volumes. The
+    /// replacement got a brand-new empty one until `carry_unnamed_volumes`; the data still
+    /// sits under a random name that no backup or folder of the panel's points at.
     /// That is #110's mechanism again, arriving through the image rather than through the
     /// catalogue, and the entries for two templates already fixed this way say so in their
     /// own rows above the catalogue.
@@ -8278,10 +8645,10 @@ mod tests {
          listener uploads and the whole database are at stake, and whether the parent bind \
          covers the children is exactly what this run answers",
         "localai | models, data, configuration and backends are all declared by the image \
-         and none is bound. A downloaded model set runs to tens of gigabytes and is fetched \
-         again after every recreate",
+         and none is bound. A downloaded model set runs to tens of gigabytes and sits outside \
+         the app's folder",
         "huginn | the image bundles its own MySQL and the catalogue binds nothing at all, so \
-         the entire database is anonymous and every recreate starts an empty one",
+         the entire database is in an anonymous volume",
         "gitness | every repository lives under /git, which the image declares and the \
          catalogue does not bind. Only the /data path is bound",
         "immich | the image declares /data while the catalogue binds the upload directory \
@@ -8289,11 +8656,11 @@ mod tests {
         "mattermost | operator-installed plugins live in the two plugin directories, both \
          declared by the image and neither bound",
         "paperless-ngx | the consume drop folder and the export directory are declared by \
-         the image and unbound, so a document waiting to be ingested does not survive",
+         the image and unbound, so a document waiting to be ingested is outside the app's folder",
         "plausible | the image declares /var/lib/plausible and the catalogue does not bind it",
         "wikijs | page content is declared by the image at a path the catalogue does not bind",
-        "filebrowser | the image declares /config, which the catalogue does not bind, so the \
-         server's own configuration resets",
+        "filebrowser | the image declares /config, which the catalogue does not bind: the \
+         server's own configuration",
         "influxdb | the image declares its configuration directory and the catalogue binds \
          only the data",
         "mongo | the config-server metadata directory is declared by the image; the data \
@@ -8651,7 +9018,7 @@ mod tests {
         );
         assert!(
             anon_unlisted.is_empty(),
-            "{} template(s) put data in an anonymous volume that no recreate carries \
+            "{} template(s) put data in an anonymous volume, outside the app's own folder \
              across, and are not recorded as doing so. Every one of these loses whatever \
              is at that path the next time its operator presses Update — declare the path \
              in the template, or record it with what is actually lost:\n  {}",

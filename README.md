@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 855 HTTP routes. 144 app templates. 5517 regression assertions. ~57MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 862 HTTP routes. 144 app templates. 5569 regression assertions. ~58MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
@@ -178,9 +178,10 @@ found, including what is still broken.
 
 ### Hosting
 - **Sites** — Static, PHP (8.1–8.5), Node.js, Python, reverse proxy. Automatic Nginx config, SSL, PHP-FPM pools.
+- **Site Analytics** — Visitors, page views, referrers, countries and status codes per site, from the server's own logs. Off by default; optional cookieless tracking script.
 - **Databases** — MariaDB/PostgreSQL in Docker. Built-in SQL browser, visual schema browser, scheduled dump/restore. Auto-cleanup on site delete.
 - **Docker Apps** — 144 templates across 14 categories (AI, CMS, Database, Media, Monitoring, and more). Compose stacks. Resource limits. GPU passthrough.
-- **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments.
+- **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments. Deploy from GitHub Actions with OIDC, no stored secret.
 - **WordPress Toolkit** — Multi-site dashboard, vulnerability scanning, security hardening, bulk updates.
 - **CMS Install** — WordPress, Laravel, Drupal, Joomla, Symfony, CodeIgniter — one click.
 - **Backups** — Scheduled, S3/SFTP remote destinations, one-click restore.
@@ -247,7 +248,7 @@ Browser → React 19 SPA → Nginx
                            └── /*     → Frontend (static files)
 ```
 
-**4 Rust binaries**: Agent (~20MB), API (~26MB), CLI (~3.9MB), MCP server (~6.6MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 18 supervised background services.
+**4 Rust binaries**: Agent (~21MB), API (~27MB), CLI (~3.9MB), MCP server (~6.4MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 19 supervised background services.
 
 | Component | Tech | Role |
 |-----------|------|------|

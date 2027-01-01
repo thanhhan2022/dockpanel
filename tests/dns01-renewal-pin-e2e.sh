@@ -358,6 +358,34 @@ has "F4c an ORDINARY recorded renewal still reaches the path write" "$F_REC" \
 has "F4d and only DNS-01 writes nothing — a wildcard's path names the ZONE" "$F_REC" "_=>return,"
 # The downgrade leaves a durable record the operator can filter for.
 has "F5 the downgrade is logged at a level the readers can count" "$F_REC" '"warning",'
+# #191 — several sites can serve one wildcard file. A row left saying `http-01`
+# renews with a single name over it and the other sites stop being covered, so
+# both doors that write a wildcard record it on every row serving that file.
+eq "F5b issuance and renewal both record a wildcard on the sites sharing it" \
+   "$(occ "$F_BSSL" "share_wildcard_certificate(&state.db,id).await;")$(occ "$F_REC" "share_wildcard_certificate(pool,site_id).await;")" "11"
+# The healer reads its list once; a sharing site renewed earlier in the pass must
+# not order the same certificate again.
+has "F5c the healer skips a row renewed since its list was read" "$F_HEAL" \
+    "iffull.ssl_expiry!=Some(*ssl_expiry){continue;}"
+# A site moved to a wildcard keeps its old certificate on disk under its own name,
+# which no vhost serves. Every question about "this site's certificate" has to be
+# asked under the served name, or a retired file answers: renewal refused over an
+# old upload, a needless order for an old panel certificate, a wrong badge.
+# (who issued it: ssl-controls F6/F7 pin both loops to the same `cert_name`.)
+has "F5f the healer takes the renewal window from the served certificate" "$F_HEAL" \
+    '"/ssl/{cert_name}/renewal-info?email={}"'
+has "F5g the site page reports the served certificate" "$F_BSSL" \
+    'format!("/ssl/status/{cert_name}")'
+# A zone's wildcard may be served only by sites below the zone: a lookup by the
+# site's own name finds nobody and the scan never renews it.
+has "F5h the scan renews through a site that serves the expiring directory" "$F_SCAN" \
+    "OR(s.ssl_challenge='dns-01'ANDs.ssl_cert_subject=\$1))"
+# A live certificate is only ever ordered over by a wildcard, and never silently
+# over one the panel has no record of issuing (an upload is Let's Encrypt too).
+has "F5d a site with SSL may only move to a wildcard" "$F_BSSL" \
+    "ifsite.ssl_enabled&&(!wildcard||site.ssl_wildcard==Some(true)){"
+has "F5e and is asked first about a certificate with no recorded challenge" "$F_BSSL" \
+    "site.ssl_challenge.is_none()||"
 
 # ⭐ s393 — THE PATH FOLLOWS THE CERTIFICATE. No renewal door writes the stored
 # certificate path (0 occurrences in either service file; both DO write
