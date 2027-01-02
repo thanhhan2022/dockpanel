@@ -12,7 +12,7 @@ use crate::error::{internal_error, err, agent_error, paginate, ApiError};
 use crate::routes::is_safe_shell_command;
 use crate::routes::sites::ProvisionStep;
 use crate::services::activity;
-use crate::services::agent::AgentHandle;
+use crate::services::agent::{AgentError, AgentHandle, DEPLOY_TIMEOUT_SECS};
 use crate::services::notifications;
 use crate::AppState;
 
@@ -256,6 +256,10 @@ pub async fn trigger(
     .map_err(|e| internal_error("trigger", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "No deploy config found"))?;
 
+    let turn = state.deploy_turns.now(id).ok_or_else(|| {
+        err(StatusCode::CONFLICT, "A deploy of this site is already running. Try again when it has finished.")
+    })?;
+
     let deploy_id = Uuid::new_v4();
 
     crate::helpers::register_provision_log(
@@ -288,7 +292,10 @@ pub async fn trigger(
 
         emit("deploy", "Running deployment", "in_progress", None);
 
-        match execute_deploy(&db, &agent, id, &domain_clone, &config, "manual").await {
+        let outcome = execute_deploy(&db, &agent, id, &domain_clone, &config, "manual").await;
+        // Before the report: whoever reads "complete" may deploy again at once.
+        drop(turn);
+        match outcome {
             Ok(log) => {
                 let ok = log.status == "success";
                 emit("deploy", "Running deployment", if ok { "done" } else { "error" },
@@ -477,14 +484,46 @@ pub async fn webhook(
         }
     };
 
+    let Some(queued) = state.deploy_turns.queue(site_id) else {
+        return Ok(Json(serde_json::json!({ "ok": true, "message": "A deploy is already waiting and will take this push" })));
+    };
+
     // Execute deploy in background (webhook should return quickly)
     let db = state.db.clone();
-    let domain_clone = domain.clone();
     tokio::spawn(async move {
-        let _ = execute_deploy(&db, &agent, site_id, &domain_clone, &config, "webhook").await;
+        let _turn = queued.turn().await;
+        // The wait can be minutes: what the deploy goes by is read again now.
+        let Some((domain, config)) = queued_target(&db, site_id).await else {
+            return;
+        };
+        let _ = execute_deploy(&db, &agent, site_id, &domain, &config, "webhook").await;
     });
 
     Ok(Json(serde_json::json!({ "ok": true, "message": "Deployment triggered" })))
+}
+
+/// The domain and settings a push that waited its turn deploys with. `None` when
+/// there is no longer anything to deploy, or an incident opened meanwhile.
+async fn queued_target(db: &sqlx::PgPool, site_id: Uuid) -> Option<(String, DeployConfig)> {
+    let config: Result<Option<DeployConfig>, _> = sqlx::query_as(
+        "SELECT * FROM deploy_configs WHERE site_id = $1 AND auto_deploy = true",
+    )
+    .bind(site_id)
+    .fetch_optional(db)
+    .await;
+    let domain: Result<Option<String>, _> = sqlx::query_scalar("SELECT domain FROM sites WHERE id = $1")
+        .bind(site_id)
+        .fetch_optional(db)
+        .await;
+    let (Ok(Some(config)), Ok(Some(domain))) = (config, domain) else {
+        tracing::warn!("Queued deploy of site {site_id} dropped: its settings could not be read or it no longer deploys on push");
+        return None;
+    };
+    if crate::helpers::site_has_open_incident(db, site_id).await {
+        tracing::warn!("Queued deploy of {domain} blocked: active incident in progress");
+        return None;
+    }
+    Some((domain, config))
 }
 
 /// Whether a deploy of this site has ever succeeded. A failed read is "no": the
@@ -502,6 +541,63 @@ async fn has_deployed(db: &sqlx::PgPool, site_id: Uuid) -> bool {
     })
 }
 
+/// Archive the site before a deploy and name the archive. `Err` means there is no copy.
+async fn take_snapshot(agent: &AgentHandle, domain: &str) -> Result<String, ()> {
+    let answer = agent.post_long(
+        &format!("/backups/{}/create", domain),
+        Some(serde_json::json!({"reason": "pre-deploy"})),
+        crate::services::agent::BACKUP_OP_TIMEOUT_SECS,
+    ).await;
+    let named = answer.map_err(|e| e.to_string()).and_then(|info| {
+        info.get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|f| !f.is_empty() && !f.contains('/') && !f.contains("..") && !f.contains('\0'))
+            .map(str::to_string)
+            .ok_or_else(|| "the agent named no archive".to_string())
+    });
+    named.map_err(|e| tracing::warn!("Pre-deploy copy of {domain} failed: {e}"))
+}
+
+/// End the life of the pre-deploy copy: put it back if the deploy failed, then delete
+/// it. It is kept only when it could not be put back. Returns the line for the log.
+async fn settle_snapshot(
+    db: &sqlx::PgPool,
+    agent: &AgentHandle,
+    site_id: Uuid,
+    domain: &str,
+    filename: &str,
+    success: bool,
+) -> &'static str {
+    let mut note = "";
+    if !success {
+        let restore_path = format!("/backups/{}/restore/{}", domain, filename);
+        match agent.post_long(&restore_path, None::<serde_json::Value>, crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
+            Ok(_) => {
+                tracing::info!("Auto-rollback: restored {filename} for {domain} after failed deploy");
+                note = "==> The deploy failed: the files the site had just before it were put back.\n";
+            }
+            Err(e) => {
+                tracing::warn!("Auto-rollback failed for {domain}, the copy {filename} is kept: {e}");
+                return "==> The deploy failed and the site's files could NOT be put back. The copy taken before it is kept on the server.\n";
+            }
+        }
+    }
+    // An agent may give two archives made in the same second one name: never delete a
+    // file that a backup record points to. A failed read keeps the file.
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM backups WHERE site_id = $1 AND filename = $2)",
+    )
+    .bind(site_id)
+    .bind(filename)
+    .fetch_one(db)
+    .await
+    .unwrap_or(true);
+    if !recorded && let Err(e) = agent.delete(&format!("/backups/{domain}/{filename}")).await {
+        tracing::warn!("Could not delete the pre-deploy copy {filename} of {domain}: {e}");
+    }
+    note
+}
+
 /// Execute a deployment: git clone/pull + run script.
 async fn execute_deploy(
     db: &sqlx::PgPool,
@@ -511,13 +607,16 @@ async fn execute_deploy(
     config: &DeployConfig,
     triggered_by: &str,
 ) -> Result<DeployLog, ApiError> {
-    // Pre-deploy backup: snapshot before deploying (best-effort, don't block deploy on failure)
-    let _ = agent.post_long(
-        &format!("/backups/{}/create", domain),
-        Some(serde_json::json!({"reason": "pre-deploy"})),
-        crate::services::agent::BACKUP_OP_TIMEOUT_SECS,
-    ).await;
-    tracing::info!("Pre-deploy backup requested for {domain}");
+    let start = std::time::Instant::now();
+
+    // A standard deploy changes the site in place, so its files are archived first and
+    // put back if it fails. A failed atomic deploy never switches `current`: there is
+    // nothing to put back.
+    let snapshot = if config.atomic_deploy {
+        None
+    } else {
+        Some(take_snapshot(agent, domain).await)
+    };
 
     // A script saved before this rule existed (or by an owner who has since been
     // demoted) must not run as root either: the check at save time is not enough.
@@ -534,7 +633,7 @@ async fn execute_deploy(
     let script_as_root = config.script_as_root && deploy_script.is_some();
 
     // Choose atomic or standard deploy path
-    let result = if config.atomic_deploy {
+    let answer = if config.atomic_deploy {
         let agent_body = serde_json::json!({
             "domain": domain,
             "repo_url": config.repo_url,
@@ -545,9 +644,9 @@ async fn execute_deploy(
             "keep_releases": config.keep_releases,
         });
         agent
-            .post("/deploy/atomic", Some(agent_body))
+            .post_long("/deploy/atomic", Some(agent_body), DEPLOY_TIMEOUT_SECS)
             .await
-            .map_err(|e| agent_error("Atomic deploy execution", e))?
+            .map_err(|e| ("Atomic deploy execution", e))
     } else {
         let agent_body = serde_json::json!({
             "domain": domain,
@@ -561,9 +660,35 @@ async fn execute_deploy(
             "redeploy": has_deployed(db, site_id).await,
         });
         agent
-            .post("/deploy/run", Some(agent_body))
+            .post_long("/deploy/run", Some(agent_body), DEPLOY_TIMEOUT_SECS)
             .await
-            .map_err(|e| agent_error("Deploy execution", e))?
+            .map_err(|e| ("Deploy execution", e))
+    };
+
+    let result = match answer {
+        Ok(result) => result,
+        Err((what, e)) => {
+            // Only an answer from the agent proves it has stopped working on the site.
+            // After a timeout or a lost connection it may still be writing, so nothing
+            // is restored over it and the copy stays on disk.
+            let mut note = "";
+            if let Some(Ok(filename)) = &snapshot {
+                if matches!(e, AgentError::Status(..)) {
+                    note = settle_snapshot(db, agent, site_id, domain, filename, false).await;
+                } else {
+                    tracing::warn!("Deploy of {domain} ended without an answer; the copy taken before it is kept: {filename}");
+                    note = "==> The agent may still be working, so nothing was restored. The copy taken before this deploy is kept on the server.\n";
+                }
+            }
+            // The log and the alert say what the caller is told, and no more.
+            let failure = agent_error(what, e);
+            let why = failure.1.0.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+            let output = format!("==> {what} failed: {why}\n{note}");
+            let duration_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+            // A log that cannot be written must not replace the failure it records.
+            let _ = record_deploy(db, site_id, domain, None, "failed", &output, triggered_by, duration_ms).await;
+            return Err(failure);
+        }
     };
 
     let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -573,37 +698,18 @@ async fn execute_deploy(
         ""
     };
     let output_owned = format!("{blocked_note}{}", result.get("output").and_then(|v| v.as_str()).unwrap_or(""));
-    let output = output_owned.as_str();
     let commit_hash = result.get("commit_hash").and_then(|v| v.as_str());
     let duration_ms = result.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
     let status = if success { "success" } else { "failed" };
 
-    // GAP 26: Auto-rollback on failed deploy — restore from most recent pre-deploy backup
-    if !success {
-        let latest_backup: Option<(String,)> = sqlx::query_as(
-            "SELECT filename FROM backups WHERE site_id = $1 ORDER BY created_at DESC LIMIT 1"
-        )
-        .bind(site_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some((filename,)) = latest_backup {
-            // Validate filename has no path separators or traversal
-            if filename.contains('/') || filename.contains("..") || filename.contains('\0') {
-                tracing::warn!("Auto-rollback: suspicious backup filename '{filename}' for {domain}, skipping");
-            } else {
-                let restore_path = format!("/backups/{}/restore/{}", domain, filename);
-                match agent.post_long(&restore_path, None::<serde_json::Value>, crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
-                    Ok(_) => tracing::info!("Auto-rollback: restored {filename} for {domain} after failed deploy"),
-                    Err(e) => tracing::warn!("Auto-rollback failed for {domain}: {e}"),
-                }
-            }
-        } else {
-            tracing::warn!("Auto-rollback: no backup found for {domain}, skipping restore");
-        }
-    }
+    // GAP 26: Auto-rollback on failed deploy — put back the copy taken just before it
+    let rollback_note = match &snapshot {
+        Some(Ok(filename)) => settle_snapshot(db, agent, site_id, domain, filename, success).await,
+        Some(Err(())) => "==> No copy of the site could be taken before this deploy, so a failure is not rolled back.\n",
+        None => "",
+    };
+    let output_owned = format!("{output_owned}{rollback_note}");
+    let output = output_owned.as_str();
 
     // GAP 56: Auto-run database migrations for Laravel sites after successful deploy
     if success {
@@ -752,6 +858,21 @@ async fn execute_deploy(
         }
     }
 
+    record_deploy(db, site_id, domain, commit_hash, status, output, triggered_by, duration_ms).await
+}
+
+/// Write a finished deploy down: its log row, the site's last status and the alert.
+#[allow(clippy::too_many_arguments)]
+async fn record_deploy(
+    db: &sqlx::PgPool,
+    site_id: Uuid,
+    domain: &str,
+    commit_hash: Option<&str>,
+    status: &str,
+    output: &str,
+    triggered_by: &str,
+    duration_ms: i32,
+) -> Result<DeployLog, ApiError> {
     // Record log
     let log: DeployLog = sqlx::query_as(
         "INSERT INTO deploy_logs (site_id, commit_hash, status, output, triggered_by, duration_ms) \
@@ -783,7 +904,7 @@ async fn execute_deploy(
     let user_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT user_id FROM sites WHERE id = $1")
         .bind(site_id).fetch_optional(db).await
         .map_err(|e| internal_error("deploy notification user lookup", e))?;
-    if success {
+    if status == "success" {
         notifications::notify_panel(db, user_id, &format!("Deploy complete: {}", domain), "Site deployment completed successfully", "info", "deploy", Some(&format!("/sites/{site_id}"))).await;
     } else {
         notifications::notify_panel(db, user_id, &format!("Deploy failed: {}", domain), output, "critical", "deploy", Some(&format!("/sites/{site_id}"))).await;

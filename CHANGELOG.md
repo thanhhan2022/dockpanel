@@ -6,9 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.275.2] - 2027-01-01
+
+### Fixed — a deploy that failed with an error left nothing in the deploy log
+
+- When the agent answered a site deploy with an error, or did not answer, no log row was written: the reason was shown once, and a deploy started by a webhook push showed nothing. Such a deploy is now recorded as failed, with the message and an alert in the notification center.
+- A deploy script that cannot be run (missing, not a regular file, past the 5 minute limit) now fails the deploy with that reason in its log, instead of "Operation failed". An atomic deploy also removes the unfinished release.
+- The duration of a non-atomic deploy counts the deploy script, not the git step alone.
+
+### Fixed — an atomic deploy with a missing deploy script reported success
+
+- When the deploy script set for a site was not in the new release, an atomic deploy skipped it, switched the site to the unbuilt release and reported success. It now fails, says which file it did not find, and leaves the release in use unchanged, as a non-atomic deploy already refused to continue.
+- **What changes for you:** a site whose deploy script path is wrong will now see its deploys fail. Correct the path in the site's Git Deploy settings, or clear it if the site needs no script.
+
+### Fixed — two deploys of one site could run at the same time
+
+- A second deploy started while one was running worked in the same folders. A deploy that then failed put its pre-deploy copy back over what the other had just deployed, which stayed recorded as successful; atomic deploys shared one staging folder and one or both failed.
+- **What changes for you:** one deploy of a site runs at a time. **Deploy** answers that a deploy is already running. A webhook push waits for the running deploy and then deploys the newest commit; further pushes in the meantime are covered by that one. A push still waiting when the panel restarts is not deployed.
+
+## [2.275.1] - 2027-01-01
+
+### Fixed — a failed site deploy restored an old backup over the site
+
+- When a deploy of a site failed, the panel restored the newest backup it had a record of, not the copy it had taken just before the deploy. Files changed since that backup went back to their old content. A failed deploy now puts back the copy taken for it, and deletes the copy afterwards. If no copy could be taken, nothing is restored, and the deploy log says so. Changes the site itself made to its files while the failed deploy ran are undone too.
+- An atomic deploy that fails no longer restores anything: the release in use was never switched.
+- A deploy that took more than 60 s was reported as failed while it was still running. The panel now waits as long as the agent works.
+- The copies taken before earlier deploys are still in `/var/backups/dockpanel/<domain>/`: the site does not list them, and they can be deleted once you do not need them.
+- Git Deploy showed a "Pre-deploy backup" step as done, but no backup was ever made: a Git deploy's domain has no site folder to archive. The step is gone.
+
 ### Fixed — a scheduled backup of a large site was recorded as failed after 60 s
 
-A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do. The snapshot Git Deploy takes before a deploy had the same 60 s limit.
+A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do.
 
 Archives left this way are still in `/var/backups/dockpanel/<domain>/`: compare that folder with the backups the site lists.
 

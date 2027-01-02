@@ -1,6 +1,6 @@
 # DockPanel Feature Manifest
 
-> **Version**: v2.275.0 | **Total**: 60+ major features, ~285 capabilities
+> **Version**: v2.275.2 | **Total**: 60+ major features, ~285 capabilities
 >
 > This file is the single source of truth for what DockPanel offers.
 > Update it whenever features are added, changed, or removed.
@@ -246,7 +246,7 @@ honest:
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 144 | derived | every commit |
 | HTTP routes | 862 (557 backend + 305 agent) | derived | every commit |
-| Regression-pin assertions | 5569 (212 suites) | derived | every commit |
+| Regression-pin assertions | 5578 (213 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
 | DB migrations | 153 | derived | every commit |
 | Supervised background services | 19 | derived | every commit |
